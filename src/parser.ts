@@ -567,7 +567,7 @@ export function parseMagikFile(
   };
 
   const emitEdge = (edge: MagikDependency): void => {
-    const key = `${edge.sourceId}|${edge.kind}|${edge.targetId}|${edge.variant ?? ""}`;
+    const key = `${edge.sourceId}|${edge.kind}|${edge.targetId}|${edge.variant ?? ""}|${edge.line}`;
     if (seenEdges.has(key)) {
       return;
     }
@@ -698,6 +698,10 @@ export function parseMagikFile(
     }
 
     if (token.type === "keyword" && (token.lower === "_clone" || token.lower === "_self")) {
+      const next = cursor.peek(1);
+      if (next && (next.type === "dot" || next.type === "lbracket")) {
+        return undefined;
+      }
       const scope = currentScope();
       if (scope?.exemplar) {
         return {
@@ -1601,7 +1605,7 @@ export function parseMagikFile(
 
     if (token.type === "identifier" || token.type === "keyword") {
       const receiver = readQualifiedName(cursor);
-      if (receiver && cursor.peek()?.type === "dot") {
+      if (receiver && cursor.peek()?.type === "dot" && cursor.peek()!.line === receiver.line) {
         cursor.next();
         const slot = readMethodName(cursor);
         if (slot?.name.endsWith("<<")) {
@@ -1647,9 +1651,34 @@ export function parseMagikFile(
       });
     }
 
+    if (token.type === "dot") {
+      cursor.next();
+      const method = readMethodName(cursor);
+      if (method && DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
+        cursor.seek(start);
+        cursor.next();
+        const pkg = scope.exemplarPackage ?? currentPackage;
+        const exemplar = scope.exemplar ?? scope.symbol.name;
+        return emitDynamicDispatch(undefined, {
+          packageName: pkg,
+          exemplar,
+          targetPrefix: `${pkg}:${exemplar}.`,
+          unresolved: false,
+        });
+      }
+      if (method && isCallSite(method.name)) {
+        const pkg = scope.exemplarPackage ?? currentPackage;
+        const exemplar = scope.exemplar ?? "_self";
+        emitCallEdge(scope.symbol.id, methodId(pkg, exemplar, method.name), method.line, method.name);
+        return true;
+      }
+      cursor.seek(start);
+      return false;
+    }
+
     if (token.type === "keyword" && (token.lower === "_self" || token.lower === "_clone")) {
       cursor.next();
-      if (cursor.peek()?.type === "dot") {
+      if (cursor.peek()?.type === "dot" && cursor.peek()!.line === token.line) {
         cursor.next();
         const method = readMethodName(cursor);
         if (method && DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
@@ -1671,9 +1700,22 @@ export function parseMagikFile(
           emitCallEdge(scope.symbol.id, methodId(pkg, exemplar, method.name), method.line, method.name);
           return true;
         }
-        if (method && cursor.peek()?.type === "dot") {
+        if (method && cursor.peek()?.type === "dot" && cursor.peek()!.line === method.line) {
           cursor.next();
           const chained = readMethodName(cursor);
+          if (
+            chained &&
+            DYNAMIC_DISPATCH.has(chained.name.toLowerCase()) &&
+            cursor.peek()?.type === "lparen"
+          ) {
+            return emitDynamicDispatch(undefined, {
+              packageName: currentPackage,
+              exemplar: method.name,
+              targetPrefix: `var:${method.name}.`,
+              unresolved: false,
+              variant: "variable",
+            });
+          }
           if (chained && isCallSite(chained.name)) {
             emitCallEdge(
               scope.symbol.id,
@@ -1703,7 +1745,7 @@ export function parseMagikFile(
           cursor.next();
         }
       }
-      if (cursor.peek()?.type === "dot") {
+      if (cursor.peek()?.type === "dot" && cursor.peek()!.line === (cursor.peek(-1)?.line ?? token.line)) {
         cursor.next();
         const method = readMethodName(cursor);
         if (method && isCallSite(method.name)) {
@@ -1722,7 +1764,7 @@ export function parseMagikFile(
 
     if (token.type === "identifier") {
       const receiver = readQualifiedName(cursor);
-      if (receiver && cursor.peek()?.type === "dot") {
+      if (receiver && cursor.peek()?.type === "dot" && cursor.peek()!.line === receiver.line) {
         cursor.next();
         const method = readMethodName(cursor);
         if (method && DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
@@ -1743,9 +1785,22 @@ export function parseMagikFile(
           );
           return true;
         }
-        if (method && cursor.peek()?.type === "dot") {
+        if (method && cursor.peek()?.type === "dot" && cursor.peek()!.line === method.line) {
           cursor.next();
           const chained = readMethodName(cursor);
+          if (
+            chained &&
+            DYNAMIC_DISPATCH.has(chained.name.toLowerCase()) &&
+            cursor.peek()?.type === "lparen"
+          ) {
+            return emitDynamicDispatch(undefined, {
+              packageName: currentPackage,
+              exemplar: method.name,
+              targetPrefix: `var:${method.name}.`,
+              unresolved: false,
+              variant: "variable",
+            });
+          }
           if (chained && isCallSite(chained.name)) {
             emitCallEdge(
               scope.symbol.id,

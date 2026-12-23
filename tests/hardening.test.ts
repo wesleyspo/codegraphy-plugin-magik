@@ -368,6 +368,83 @@ _endmethod
     expect(result.dependencies.some((edge) => edge.targetId === "user:in.get_line")).toBe(false);
   });
 
+  it("does not infer the enclosing exemplar from _self.method() assignments", () => {
+    const source = `
+_method my_exemplar.load()
+    v << _self.get_data()
+    v.empty?
+    v.empty?()
+    l_me << _self
+    l_me.empty?()
+    cloned << _clone
+    cloned.empty?()
+_endmethod
+`;
+    const result = parseMagikFile("infer-self.magik", source);
+    expect(result.dependencies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ targetId: "user:my_exemplar.get_data" }),
+        expect.objectContaining({ targetId: "var:v.empty?", variant: "variable" }),
+        expect.objectContaining({ targetId: "user:my_exemplar.empty?" }),
+      ]),
+    );
+    expect(
+      result.dependencies.filter((edge) => edge.targetId === "user:my_exemplar.empty?").length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("binds consecutive leading .slot assignments to _self", () => {
+    const source = `
+_method my_exemplar.init(a_parent, a_view)
+    .task << a_parent
+    .elec_view << a_view
+_endmethod
+`;
+    const result = parseMagikFile("leading-dot.magik", source);
+    expect(result.dependencies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          targetId: "user:my_exemplar.task<<",
+          variant: "assignment",
+        }),
+        expect.objectContaining({
+          targetId: "user:my_exemplar.elec_view<<",
+          variant: "assignment",
+        }),
+      ]),
+    );
+    expect(result.dependencies.some((edge) => edge.targetId.includes("a_parent.elec_view"))).toBe(false);
+  });
+
+  it("recognizes chained perform() and keeps distinct call sites", () => {
+    const source = `
+_method my_exemplar.dispatch(a_geo)
+    a_geo.rwo.perform(:alias)
+    x.substitute_string()
+    y.substitute_string()
+    x.substitute_string()
+    y.substitute_string()
+    _self.perform(:one)
+    _self.perform(:two)
+_endmethod
+`;
+    const result = parseMagikFile("chain.magik", source);
+    expect(result.dependencies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          targetId: "var:rwo.alias",
+          variant: "dynamic",
+        }),
+        expect.objectContaining({ targetId: "user:my_exemplar.one", variant: "dynamic" }),
+        expect.objectContaining({ targetId: "user:my_exemplar.two", variant: "dynamic" }),
+      ]),
+    );
+    expect(result.dependencies.some((edge) => edge.targetId === "var:rwo.perform")).toBe(false);
+    expect(result.dependencies.filter((edge) => edge.targetId === "user:x.substitute_string")).toHaveLength(2);
+    expect(result.dependencies.filter((edge) => edge.targetId === "user:y.substitute_string")).toHaveLength(2);
+    expect(result.confidence.metrics.dynamicDispatchCount).toBeGreaterThanOrEqual(3);
+  });
+
   it("classifies slot assignments separately from calls", () => {
     const source = `
 _method network_asset.init(id)
