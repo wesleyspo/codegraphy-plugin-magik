@@ -100,7 +100,7 @@ Each symbol carries `startLine` / `endLine`, an optional `signature`, and Magik 
 
 `#` comments, strings, and character literals are stripped before parsing. `##` comments are kept as documentation. Duplicate edges in the same file are removed.
 
-`_handling condition _with _proc ... _endproc` and `_handling condition _with _default` are valid Magik and do **not** expect `_endhandling`. Slot writes such as `.status << val` are recorded with `variant: "assignment"`. Calls on locals or parameters are emitted as `var:name.message` unless the receiver type can be inferred from `_local x << exemplar.new()`. Variable or concatenated `perform()` names become `dynamic-unresolved` edges instead of malformed targets.
+`_handling condition _with _proc ... _endproc` and `_handling condition _with _default` are valid Magik and do **not** expect `_endhandling`. Slot writes such as `.status << val` are recorded with `variant: "assignment"`. Calls on locals, parameters, `_for` binders, and implicitly assigned variables (`a_stream << ...`) are emitted as `var:name.message` unless the receiver type can be inferred from `_local x << exemplar.new()`. Variable or concatenated `perform()` names become `dynamic-unresolved` edges instead of malformed targets. `##` documentation comments may appear immediately after `(` in `define_pseudo_slot`, `define_shared_constant`, `define_shared_variable`, and `define_slot_access`.
 
 ## Mapping confidence
 
@@ -127,6 +127,15 @@ Every parse result includes `confidence`:
 ```
 
 The CodeGraphy adapter copies the file-level estimate onto the file node metadata (`confidenceScore`, `confidenceLevel`, `recommendedStrategy`, `confidenceReasons`) so agents can decide whether to trust the graph.
+
+Directory audits do **not** re-score pooled counters. The directory score is:
+
+1. the definition-weighted average of file scores (`weight = max(mappedDefinitions, 1)`)
+2. minus `4` points per low-confidence file (maximum `12`)
+3. minus `2` points per medium-confidence file (maximum `6`)
+4. capped below `high` when any file is low, or when the directory still contains unmatched blocks or syntax anomalies
+
+The CLI still exits `2` when any file is low or the directory contains unmatched blocks / syntax anomalies, even if the averaged score itself is higher.
 
 After indexing, run:
 

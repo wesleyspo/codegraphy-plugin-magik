@@ -25,7 +25,9 @@ network_asset.define_slot_access(:status,
     :writable)
 $
 _pragma(classify_level=basic, topic={network})
-network_asset.define_shared_constant(:default_status,
+network_asset.define_shared_constant(
+    ## Default lifecycle status for a newly created asset.
+    :default_status,
     :planned,
     :public)
 $
@@ -42,9 +44,17 @@ network_asset.define_pseudo_slot(:inspection_note,
 $
 _pragma(classify_level=basic, topic={network})
 network_asset.define_pseudo_slot(
+    ## Crew label stored as a pseudo slot on the exemplar.
     :crew_label,
     :unassigned,
     :public)
+$
+_pragma(classify_level=basic, topic={network})
+network_asset.define_slot_access(
+    ## Stable asset identifier.
+    :asset_key,
+    :readable,
+    :writable)
 $
 _pragma(classify_level=basic, topic={network})
 network_asset.define_property(:label, :label<<, :public)

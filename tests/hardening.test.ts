@@ -1,5 +1,13 @@
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseMagikFile, parseModuleDef } from "../src/index.js";
+import {
+  analyzeDirectoryConfidence,
+  parseMagikFile,
+  parseModuleDef,
+  summarizeMappingConfidence,
+} from "../src/index.js";
 
 describe("Magik block matching", () => {
   it("does not treat _handling/_with/_proc as an unclosed block", () => {
@@ -65,6 +73,49 @@ _endmethod
 });
 
 describe("definitions, ranges, and globals", () => {
+  it("maps define_* calls whose argument lists start with ## doc comments", () => {
+    const source = `
+my_exemplar.define_pseudo_slot(
+  ## Doc comment describing the slot
+  :my_slot,
+  _unset,
+  :public
+)
+my_exemplar.define_shared_constant(
+  ## Default status
+  :default_status,
+  :planned,
+  :public
+)
+my_exemplar.define_shared_variable(
+  ## Cache
+  :asset_cache,
+  _unset,
+  :private
+)
+my_exemplar.define_slot_access(
+  ## Identifier
+  :id,
+  :readable,
+  :writable
+)
+`;
+    const result = parseMagikFile("docs.magik", source);
+    expect(result.symbols.map((symbol) => symbol.id)).toEqual(
+      expect.arrayContaining([
+        "user:my_exemplar.my_slot",
+        "user:my_exemplar.default_status",
+        "user:my_exemplar.asset_cache",
+        "user:my_exemplar.id",
+      ]),
+    );
+    expect(result.symbols.find((symbol) => symbol.id === "user:my_exemplar.my_slot")?.docComment).toContain(
+      "Doc comment describing the slot",
+    );
+    expect(result.confidence.metrics.syntaxAnomalies).toBe(0);
+    expect(result.confidence.metrics.mappedDefinitions).toBe(4);
+  });
+
   it("maps define_pseudo_slot including multi-line calls", () => {
     const source = `
 network_asset.define_pseudo_slot(:inspection_note, _unset, :public)
@@ -248,6 +299,75 @@ _endmethod
     expect(result.confidence.score).toBeGreaterThanOrEqual(80);
   });
 
+  it("keeps scanning calls and perform() on assignment right-hand sides", () => {
+    const source = `
+_method network_asset.update(obj, other, coord_symbol)
+    _self.slot << _self.helper()
+    obj.slot << other.perform(:msg)
+    obj.slot << other.perform(coord_symbol)
+_endmethod
+`;
+    const result = parseMagikFile("rhs.magik", source);
+    expect(result.dependencies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          targetId: "user:network_asset.slot<<",
+          variant: "assignment",
+        }),
+        expect.objectContaining({
+          targetId: "user:network_asset.helper",
+        }),
+        expect.objectContaining({
+          targetId: "var:other.msg",
+          variant: "dynamic",
+        }),
+        expect.objectContaining({
+          targetId: "dynamic:coord_symbol",
+          variant: "dynamic-unresolved",
+        }),
+      ]),
+    );
+  });
+
+  it("treats implicitly assigned variables and _for binders as var receivers", () => {
+    const source = `
+_method network_asset.load()
+    a_stream << input_stream.new()
+    a_stream.get()
+    l_cursor << cursor.new()
+    l_cursor.get()
+    in << a_stream
+    in.get_line()
+    scratch << _unset
+    scratch.close()
+    _for item _over items.elements()
+    _loop
+        item.close()
+    _endloop
+    _for k, v _over table.fast_keys_and_elements()
+    _loop
+        v.touch()
+        k.as_text()
+    _endloop
+_endmethod
+`;
+    const result = parseMagikFile("implicit.magik", source);
+    expect(result.dependencies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ targetId: "user:input_stream.get" }),
+        expect.objectContaining({ targetId: "user:cursor.get" }),
+        expect.objectContaining({ targetId: "user:input_stream.get_line" }),
+        expect.objectContaining({ targetId: "var:scratch.close", variant: "variable" }),
+        expect.objectContaining({ targetId: "var:item.close", variant: "variable" }),
+        expect.objectContaining({ targetId: "var:v.touch", variant: "variable" }),
+        expect.objectContaining({ targetId: "var:k.as_text", variant: "variable" }),
+      ]),
+    );
+    expect(result.dependencies.some((edge) => edge.targetId === "user:a_stream.get")).toBe(false);
+    expect(result.dependencies.some((edge) => edge.targetId === "user:l_cursor.get")).toBe(false);
+    expect(result.dependencies.some((edge) => edge.targetId === "user:in.get_line")).toBe(false);
+  });
+
   it("classifies slot assignments separately from calls", () => {
     const source = `
 _method network_asset.init(id)
@@ -365,5 +485,44 @@ _endmethod
       0,
     );
     expect(result.confidence.recommendedStrategy).not.toBe("use-graph");
+  });
+});
+
+describe("directory confidence aggregation", () => {
+  it("averages file scores instead of pooling penalties across the directory", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magik-dir-"));
+    await mkdir(join(root, "source"), { recursive: true });
+    const clean = `
+_pragma(classify_level=basic, topic={network})
+_method network_asset.ok()
+    _self.touch()
+_endmethod
+`;
+    await writeFile(join(root, "source", "a.magik"), clean, "utf8");
+    await writeFile(join(root, "source", "b.magik"), clean, "utf8");
+    await writeFile(join(root, "source", "c.magik"), clean, "utf8");
+    await writeFile(
+      join(root, "source", "dynamic.magik"),
+      `
+_method network_asset.dispatch(name)
+    _self.perform(name)
+    other.perform(name)
+    unknown.perform(name)
+    missing.perform(name)
+_endmethod
+`,
+      "utf8",
+    );
+
+    const report = await analyzeDirectoryConfidence(root);
+    const average =
+      report.results.reduce((sum, result) => sum + result.confidence.score, 0) / report.results.length;
+    expect(report.results).toHaveLength(4);
+    expect(Math.abs(report.summary.score - average)).toBeLessThan(12);
+    expect(report.summary.score).toBeGreaterThan(60);
+    expect(report.summary.reasons.some((reason) => reason.includes("definition-weighted average"))).toBe(
+      true,
+    );
+    expect(summarizeMappingConfidence(report.results).score).toBe(report.summary.score);
   });
 });

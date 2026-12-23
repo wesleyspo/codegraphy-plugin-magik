@@ -173,6 +173,10 @@ export function emptyConfidence(
   return estimateMagikMappingConfidence(emptyMetrics(), thresholds);
 }
 
+function fileWeight(result: MagikParseResult): number {
+  return Math.max(result.confidence.metrics.mappedDefinitions, 1);
+}
+
 export function summarizeMappingConfidence(
   results: readonly MagikParseResult[],
   thresholds?: MagikConfidenceThresholds,
@@ -181,8 +185,11 @@ export function summarizeMappingConfidence(
   metrics.pragmaCoverage = 0;
 
   let pragmaWeight = 0;
+  let scoreWeight = 0;
+  let weightedScore = 0;
   for (const result of results) {
     const current = result.confidence.metrics;
+    const weight = fileWeight(result);
     metrics.totalDefinitions += current.totalDefinitions;
     metrics.mappedDefinitions += current.mappedDefinitions;
     metrics.dynamicDispatchCount += current.dynamicDispatchCount;
@@ -191,27 +198,67 @@ export function summarizeMappingConfidence(
     metrics.syntaxAnomalies += current.syntaxAnomalies ?? 0;
     metrics.callCount += current.callCount ?? 0;
     metrics.unmappedExecutable += current.unmappedExecutable ?? 0;
-    pragmaWeight += current.pragmaCoverage * Math.max(current.mappedDefinitions, 1);
+    pragmaWeight += current.pragmaCoverage * weight;
+    scoreWeight += weight;
+    weightedScore += result.confidence.score * weight;
   }
 
-  const weight = results.reduce(
-    (sum, result) => sum + Math.max(result.confidence.metrics.mappedDefinitions, 1),
-    0,
+  metrics.pragmaCoverage = scoreWeight === 0 ? 1 : Number((pragmaWeight / scoreWeight).toFixed(2));
+
+  const reasons: string[] = [];
+  const average = scoreWeight === 0 ? 100 : weightedScore / scoreWeight;
+  reasons.push(
+    `Directory score is the definition-weighted average of ${results.length} file score${
+      results.length === 1 ? "" : "s"
+    } (${average.toFixed(1)})`,
   );
-  metrics.pragmaCoverage = weight === 0 ? 1 : Number((pragmaWeight / weight).toFixed(2));
 
-  const summary = estimateMagikMappingConfidence(metrics, thresholds);
-  if (results.length > 0) {
-    const lowFiles = results.filter((result) => result.confidence.level === "low").length;
-    const mediumFiles = results.filter((result) => result.confidence.level === "medium").length;
-    if (lowFiles > 0) {
-      summary.reasons.push(`${lowFiles} file(s) scored low mapping confidence`);
-    }
-    if (mediumFiles > 0) {
-      summary.reasons.push(`${mediumFiles} file(s) scored medium mapping confidence`);
-    }
+  const lowFiles = results.filter((result) => result.confidence.level === "low").length;
+  const mediumFiles = results.filter((result) => result.confidence.level === "medium").length;
+  const lowPenalty = Math.min(12, lowFiles * 4);
+  const mediumPenalty = Math.min(6, mediumFiles * 2);
+  if (lowPenalty > 0) {
+    reasons.push(
+      `Subtracted ${lowPenalty} point(s) for ${lowFiles} low-confidence file${lowFiles === 1 ? "" : "s"}`,
+    );
   }
-  return summary;
+  if (mediumPenalty > 0) {
+    reasons.push(
+      `Subtracted ${mediumPenalty} point(s) for ${mediumFiles} medium-confidence file${
+        mediumFiles === 1 ? "" : "s"
+      }`,
+    );
+  }
+  if (metrics.unclosedBlocks > 0) {
+    reasons.push(
+      metrics.unclosedBlocks === 1
+        ? "Directory contains an unmatched Magik block"
+        : `Directory contains ${metrics.unclosedBlocks} unmatched Magik block(s)`,
+    );
+  }
+  if (metrics.syntaxAnomalies > 0) {
+    reasons.push(
+      metrics.syntaxAnomalies === 1
+        ? "Directory contains 1 Magik syntax anomaly"
+        : `Directory contains ${metrics.syntaxAnomalies} Magik syntax anomalies`,
+    );
+  }
+
+  let score = clampScore(average - lowPenalty - mediumPenalty);
+  if ((metrics.unclosedBlocks > 0 || metrics.syntaxAnomalies > 0 || lowFiles > 0) && score >= (thresholds?.high ?? DEFAULT_HIGH)) {
+    score = (thresholds?.high ?? DEFAULT_HIGH) - 1;
+    reasons.push("Directory score capped below high because at least one file needs source verification");
+  }
+
+  const level = levelFor(score, thresholds);
+  return {
+    score,
+    ratio: Number((score / 100).toFixed(2)),
+    level,
+    recommendedStrategy: strategyFor(level),
+    metrics,
+    reasons,
+  };
 }
 
 export function formatMappingConfidenceReport(
@@ -230,6 +277,7 @@ export function formatMappingConfidenceReport(
     `unclosedBlocks: ${summary.metrics.unclosedBlocks}`,
     `syntaxAnomalies: ${summary.metrics.syntaxAnomalies}`,
     `pragmaCoverage: ${summary.metrics.pragmaCoverage}`,
+    "aggregation: definition-weighted average of file scores, minus 4 points per low file (max 12) and 2 points per medium file (max 6)",
     "reasons:",
     ...summary.reasons.map((reason) => `- ${reason}`),
   ];

@@ -65,6 +65,7 @@ _method network_asset.apply_status(a_stream, l_order)
     _local current << network_asset.new(l_order.id)
     _local line << a_stream.get_line()
     current.status << :in_service
+    current.inspection_note << _self.touch()
     _self.status << :in_service
     _if current.active?
     _then

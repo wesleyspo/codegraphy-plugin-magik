@@ -9,7 +9,7 @@ These fixtures are synthetic Smallworld-style workspaces used by `npm test` and 
 - `products/field_ops/product.def` — product module list
 - `modules/network_assets/module.def` — module definition, including a duplicated `requires` entry
 - `modules/network_assets/load_list.txt` — load order
-- `modules/network_assets/source/*.magik` — exemplars, mixins, methods, shared state, pseudo slots, globals, `_handling`, `_protect`, and `perform()` dispatch
+- `modules/network_assets/source/*.magik` — exemplars, mixins, methods, shared state, pseudo slots, globals, `_handling`, `_protect`, `perform()` dispatch, and `##` doc comments immediately after `(` in `define_*` calls
 
 Audit the clean workspace with:
 

@@ -21,6 +21,10 @@ describe("clean model scripts", () => {
       await readExample("clean/modules/network_assets/source/network_asset.magik"),
     );
     expect(exemplar.symbols.some((symbol) => symbol.kind === "pseudo_slot")).toBe(true);
+    expect(exemplar.symbols.some((symbol) => symbol.id === "user:network_asset.crew_label")).toBe(true);
+    expect(exemplar.symbols.some((symbol) => symbol.id === "user:network_asset.default_status")).toBe(true);
+    expect(exemplar.symbols.some((symbol) => symbol.id === "user:network_asset.asset_key")).toBe(true);
+    expect(exemplar.confidence.metrics.syntaxAnomalies).toBe(0);
     expect(exemplar.symbols.find((symbol) => symbol.kind === "exemplar")?.endLine).toBeGreaterThan(
       exemplar.symbols.find((symbol) => symbol.kind === "exemplar")?.startLine ?? 0,
     );
