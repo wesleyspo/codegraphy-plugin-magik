@@ -1,0 +1,17 @@
+_package user
+$
+_pragma(classify_level=basic, topic={network})
+def_slotted_exemplar(:survey_crew, {{:id, _unset}}, {})
+$
+_method survey_crew.before()
+    _self.ok()
+_endmethod
+$
+## Corrupted fragment: unmatched closer plus a truncated call.
+_endloop
+survey_crew.define_shared_constant(
+$
+_method survey_crew.ok()
+    _return _self
+_endmethod
+$

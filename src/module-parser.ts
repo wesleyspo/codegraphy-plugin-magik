@@ -58,6 +58,7 @@ export function parseModuleDef(
   let endLine = 1;
   let description: string | undefined;
   let attemptedRequires = 0;
+  const seenRequires = new Set<string>();
 
   for (let index = 0; index < lines.length; index += 1) {
     const lineNumber = index + 1;
@@ -92,16 +93,23 @@ export function parseModuleDef(
       continue;
     }
 
-    attemptedRequires += 1;
     const dependencyName = text.split(/\s+/)[0];
     if (!dependencyName || SECTION_HEADERS.has(dependencyName.toLowerCase())) {
+      attemptedRequires += 1;
       continue;
     }
 
     const sourceId = moduleId(moduleName);
     const targetId = moduleId(dependencyName);
+    const requireKey = dependencyName.toLowerCase();
+    if (seenRequires.has(requireKey) || sourceId === targetId) {
+      continue;
+    }
+    seenRequires.add(requireKey);
+    attemptedRequires += 1;
+
     const key = `${sourceId}|requires_module|${targetId}`;
-    if (seen.has(key) || sourceId === targetId) {
+    if (seen.has(key)) {
       continue;
     }
     seen.add(key);
@@ -148,6 +156,9 @@ export function parseModuleDef(
         unresolvedReceivers: 0,
         unclosedBlocks: moduleName ? 0 : 1,
         pragmaCoverage: 1,
+        syntaxAnomalies: moduleName ? 0 : 1,
+        callCount: 0,
+        unmappedExecutable: moduleName ? 0 : 1,
       },
       options.confidenceThresholds,
     ),

@@ -82,7 +82,8 @@ Current CodeGraphy does **not** load a `codegraphy.config.ts` file. Plugin ident
 | `define_shared_variable` | `shared_variable` | `user:poste_eletrico.cache` |
 | `define_property` | `property` | `user:poste_eletrico.tensao` |
 | `define_slot_access` | `slot_access` | `user:poste_eletrico.id` |
-| `_global name` | `global` | `user:electric_network` |
+| `define_pseudo_slot` | `pseudo_slot` | `user:poste_eletrico.inspection_note` |
+| `_global name` / `_global name << _proc ... _endproc` | `global` | `user:electric_network` |
 | `load_list.txt` | `load_list` | `load_list:rede_eletrica` |
 
 Each symbol carries `startLine` / `endLine`, an optional `signature`, and Magik `##` documentation comments. CodeGraphy symbol ids are prefixed with `magik:`. `_pragma(...)` is stored on the next exemplar, mixin, or method. `_private`, `_iter`, and `_abstract` are recorded on methods.
@@ -98,6 +99,8 @@ Each symbol carries `startLine` / `endLine`, an optional `signature`, and Magik 
 | `loads_file` | `magik:loads_file` | `.magik` files listed in `load_list.txt` |
 
 `#` comments, strings, and character literals are stripped before parsing. `##` comments are kept as documentation. Duplicate edges in the same file are removed.
+
+`_handling condition _with _proc ... _endproc` and `_handling condition _with _default` are valid Magik and do **not** expect `_endhandling`. Slot writes such as `.status << val` are recorded with `variant: "assignment"`. Calls on locals or parameters are emitted as `var:name.message` unless the receiver type can be inferred from `_local x << exemplar.new()`. Variable or concatenated `perform()` names become `dynamic-unresolved` edges instead of malformed targets.
 
 ## Mapping confidence
 
@@ -115,6 +118,8 @@ Every parse result includes `confidence`:
     dynamicDispatchCount,
     unresolvedReceivers,
     unclosedBlocks,
+    syntaxAnomalies,
+    callCount,
     pragmaCoverage
   },
   reasons: ["..."]
@@ -177,6 +182,19 @@ _private _method poste_eletrico.ativo?
     _return _self.id _isnt _unset
 _endmethod
 $
+```
+
+## Model scripts
+
+Reusable fixtures live under [`examples/`](examples/README.md):
+
+- [`examples/clean/`](examples/clean/) — synthetic `product.def`, `module.def` (including duplicate `requires`), `load_list.txt`, and Magik sources covering exemplars, pseudo slots, `_handling`, `_protect`, global procedures, and `perform()`
+- [`examples/syntax-errors/`](examples/syntax-errors/) — intentionally malformed files used to prove the parser never crashes and that confidence drops when correlation is unsafe
+
+```bash
+npm run build
+node dist/cli.js examples/clean
+node dist/cli.js examples/syntax-errors
 ```
 
 ## Development

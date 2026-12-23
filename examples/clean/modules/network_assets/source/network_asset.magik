@@ -1,0 +1,51 @@
+_package user
+$
+## Shared mixin for named field assets.
+_pragma(classify_level=basic, topic={network})
+def_mixin(:named_asset_mixin, {})
+$
+## Slotted exemplar for a generic network asset.
+_pragma(classify_level=basic, topic={network})
+def_slotted_exemplar(:network_asset,
+    {
+        {:id, _unset},
+        {:status, :planned},
+        {:collections_md, _unset}
+    },
+    {:rwo_record, :named_asset_mixin})
+$
+_pragma(classify_level=basic, topic={network})
+network_asset.define_slot_access(:id,
+    :readable,
+    :writable)
+$
+_pragma(classify_level=basic, topic={network})
+network_asset.define_slot_access(:status,
+    :readable,
+    :writable)
+$
+_pragma(classify_level=basic, topic={network})
+network_asset.define_shared_constant(:default_status,
+    :planned,
+    :public)
+$
+_pragma(classify_level=restricted, topic={network})
+network_asset.define_shared_variable(:asset_cache,
+    _unset,
+    :private)
+$
+## Pseudo slot added after the exemplar is defined.
+_pragma(classify_level=basic, topic={network})
+network_asset.define_pseudo_slot(:inspection_note,
+    _unset,
+    :public)
+$
+_pragma(classify_level=basic, topic={network})
+network_asset.define_pseudo_slot(
+    :crew_label,
+    :unassigned,
+    :public)
+$
+_pragma(classify_level=basic, topic={network})
+network_asset.define_property(:label, :label<<, :public)
+$

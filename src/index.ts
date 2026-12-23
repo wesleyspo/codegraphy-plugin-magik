@@ -64,7 +64,7 @@ export { analyzeDirectoryConfidence } from "./audit.js";
 export type { MagikDirectoryConfidenceReport } from "./audit.js";
 
 export const MAGIK_PLUGIN_ID = "codegraphy.magik";
-export const MAGIK_PLUGIN_VERSION = "1.1.0";
+export const MAGIK_PLUGIN_VERSION = "1.2.0";
 export const MAGIK_API_VERSION = "^4.0.0";
 
 const DEFAULT_EXTENSIONS = [".magik", ".def", ".txt"];
@@ -312,6 +312,7 @@ function mapParseResult(
       dynamicDispatchCount: result.confidence.metrics.dynamicDispatchCount,
       unresolvedReceivers: result.confidence.metrics.unresolvedReceivers,
       unclosedBlocks: result.confidence.metrics.unclosedBlocks,
+      syntaxAnomalies: result.confidence.metrics.syntaxAnomalies,
       pragmaCoverage: result.confidence.metrics.pragmaCoverage,
       ...(moduleName ? { moduleName } : {}),
     },

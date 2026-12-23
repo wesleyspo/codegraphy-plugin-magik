@@ -1,0 +1,14 @@
+_package user
+$
+_method survey_crew.walk()
+    _if _true
+    _then
+        _block
+            _self.step()
+        # missing _endblock and _endif
+_endmethod
+$
+_method survey_crew.step()
+    _return _self
+_endmethod
+$

@@ -1,0 +1,8 @@
+_package user
+$
+_endmethod
+$
+_method survey_crew.ok()
+    _return _true
+_endmethod
+$

@@ -1,0 +1,4 @@
+# Synthetic load order for the network_assets module
+source/network_asset.magik
+source/network_asset_methods.magik
+source/asset_procedures.magik

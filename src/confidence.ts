@@ -45,6 +45,20 @@ function strategyFor(level: MagikConfidenceLevel): MagikRecommendedStrategy {
   return "read-source-directly";
 }
 
+function emptyMetrics(): MagikConfidenceMetrics {
+  return {
+    totalDefinitions: 0,
+    mappedDefinitions: 0,
+    dynamicDispatchCount: 0,
+    unresolvedReceivers: 0,
+    unclosedBlocks: 0,
+    pragmaCoverage: 1,
+    syntaxAnomalies: 0,
+    callCount: 0,
+    unmappedExecutable: 0,
+  };
+}
+
 export function estimateMagikMappingConfidence(
   metrics: MagikConfidenceMetrics,
   thresholds?: MagikConfidenceThresholds,
@@ -69,13 +83,28 @@ export function estimateMagikMappingConfidence(
     score -= Math.min(60, metrics.unclosedBlocks * 50);
     reasons.push(
       metrics.unclosedBlocks === 1
-        ? "Unmatched _method/_endmethod block"
+        ? "Unmatched Magik block"
         : `Unmatched ${metrics.unclosedBlocks} Magik block(s)`,
     );
   }
 
+  if (metrics.syntaxAnomalies > 0) {
+    score -= Math.min(40, metrics.syntaxAnomalies * 15);
+    reasons.push(
+      metrics.syntaxAnomalies === 1
+        ? "Detected 1 Magik syntax anomaly"
+        : `Detected ${metrics.syntaxAnomalies} Magik syntax anomalies`,
+    );
+  }
+
   if (metrics.dynamicDispatchCount > 0) {
-    score -= Math.min(36, metrics.dynamicDispatchCount * 6);
+    const dynamicRatio =
+      metrics.callCount === 0 ? 1 : metrics.dynamicDispatchCount / Math.max(metrics.callCount, 1);
+    const penalty =
+      dynamicRatio >= 0.5
+        ? Math.min(36, metrics.dynamicDispatchCount * 6)
+        : Math.min(18, metrics.dynamicDispatchCount * 3);
+    score -= penalty;
     reasons.push(
       `Detected ${metrics.dynamicDispatchCount} dynamic perform() dispatch${
         metrics.dynamicDispatchCount === 1 ? "" : "es"
@@ -84,23 +113,42 @@ export function estimateMagikMappingConfidence(
   }
 
   if (metrics.unresolvedReceivers > 0) {
-    const unresolvedRatio =
-      metrics.mappedDefinitions === 0
-        ? 1
-        : metrics.unresolvedReceivers / Math.max(metrics.mappedDefinitions, 1);
-    score -= Math.min(35, Math.round(unresolvedRatio * 35) + metrics.unresolvedReceivers);
-    reasons.push(
-      unresolvedRatio >= 0.35
-        ? "High ratio of unresolved receiver calls"
-        : `Detected ${metrics.unresolvedReceivers} unresolved receiver call${
-            metrics.unresolvedReceivers === 1 ? "" : "s"
-          }`,
-    );
+    const denominator = Math.max(metrics.callCount, metrics.unresolvedReceivers, 1);
+    const unresolvedRatio = metrics.unresolvedReceivers / denominator;
+    if (unresolvedRatio >= 0.35) {
+      score -= Math.min(25, Math.round(unresolvedRatio * 25));
+      reasons.push("High ratio of unresolved receiver calls");
+    } else if (unresolvedRatio >= 0.15) {
+      score -= 8;
+      reasons.push(
+        `Detected ${metrics.unresolvedReceivers} unresolved receiver call${
+          metrics.unresolvedReceivers === 1 ? "" : "s"
+        }`,
+      );
+    } else {
+      reasons.push(
+        `Detected ${metrics.unresolvedReceivers} unresolved receiver call${
+          metrics.unresolvedReceivers === 1 ? "" : "s"
+        }`,
+      );
+    }
   }
 
   if (metrics.mappedDefinitions >= 4 && metrics.pragmaCoverage < 0.25) {
     score -= 8;
     reasons.push("Low _pragma coverage on mapped definitions");
+  }
+
+  if (metrics.unmappedExecutable > 0 && metrics.mappedDefinitions === 0) {
+    score = Math.min(score, 49);
+    reasons.push("Non-empty Magik source produced no mapped symbols");
+  }
+
+  if (
+    (metrics.unclosedBlocks > 0 || metrics.syntaxAnomalies > 0) &&
+    score >= (thresholds?.high ?? DEFAULT_HIGH)
+  ) {
+    score = (thresholds?.high ?? DEFAULT_HIGH) - 1;
   }
 
   const finalScore = clampScore(score);
@@ -122,31 +170,15 @@ export function estimateMagikMappingConfidence(
 export function emptyConfidence(
   thresholds?: MagikConfidenceThresholds,
 ): MagikMappingConfidence {
-  return estimateMagikMappingConfidence(
-    {
-      totalDefinitions: 0,
-      mappedDefinitions: 0,
-      dynamicDispatchCount: 0,
-      unresolvedReceivers: 0,
-      unclosedBlocks: 0,
-      pragmaCoverage: 1,
-    },
-    thresholds,
-  );
+  return estimateMagikMappingConfidence(emptyMetrics(), thresholds);
 }
 
 export function summarizeMappingConfidence(
   results: readonly MagikParseResult[],
   thresholds?: MagikConfidenceThresholds,
 ): MagikMappingConfidence {
-  const metrics: MagikConfidenceMetrics = {
-    totalDefinitions: 0,
-    mappedDefinitions: 0,
-    dynamicDispatchCount: 0,
-    unresolvedReceivers: 0,
-    unclosedBlocks: 0,
-    pragmaCoverage: 0,
-  };
+  const metrics = emptyMetrics();
+  metrics.pragmaCoverage = 0;
 
   let pragmaWeight = 0;
   for (const result of results) {
@@ -156,6 +188,9 @@ export function summarizeMappingConfidence(
     metrics.dynamicDispatchCount += current.dynamicDispatchCount;
     metrics.unresolvedReceivers += current.unresolvedReceivers;
     metrics.unclosedBlocks += current.unclosedBlocks;
+    metrics.syntaxAnomalies += current.syntaxAnomalies ?? 0;
+    metrics.callCount += current.callCount ?? 0;
+    metrics.unmappedExecutable += current.unmappedExecutable ?? 0;
     pragmaWeight += current.pragmaCoverage * Math.max(current.mappedDefinitions, 1);
   }
 
@@ -193,6 +228,7 @@ export function formatMappingConfidenceReport(
     `dynamicDispatchCount: ${summary.metrics.dynamicDispatchCount}`,
     `unresolvedReceivers: ${summary.metrics.unresolvedReceivers}`,
     `unclosedBlocks: ${summary.metrics.unclosedBlocks}`,
+    `syntaxAnomalies: ${summary.metrics.syntaxAnomalies}`,
     `pragmaCoverage: ${summary.metrics.pragmaCoverage}`,
     "reasons:",
     ...summary.reasons.map((reason) => `- ${reason}`),

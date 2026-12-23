@@ -20,6 +20,7 @@ const SHARED_DEFINERS: Record<string, MagikSymbolKind> = {
   define_shared_variable: "shared_variable",
   define_property: "property",
   define_slot_access: "slot_access",
+  define_pseudo_slot: "pseudo_slot",
 };
 
 const METHOD_MODIFIERS = new Set(["_private", "_iter", "_abstract"]);
@@ -33,27 +34,27 @@ const LOCAL_DECLARATORS = new Set([
   "_gather",
 ]);
 
-const BLOCK_OPENERS = new Set([
-  "_block",
-  "_proc",
-  "_loop",
-  "_if",
-  "_protect",
-  "_handling",
-  "_catch",
-  "_try",
-]);
+const BLOCK_CLOSERS: Record<string, string> = {
+  _block: "_endblock",
+  _proc: "_endproc",
+  _loop: "_endloop",
+  _if: "_endif",
+  _protect: "_endprotect",
+  _try: "_endtry",
+  _catch: "_endcatch",
+  _lock: "_endlock",
+};
 
-const BLOCK_CLOSERS = new Set([
-  "_endblock",
-  "_endproc",
-  "_endloop",
-  "_endif",
-  "_endprotect",
-  "_endhandling",
-  "_endcatch",
-  "_endtry",
-]);
+const BLOCK_CLOSER_TO_OPENER: Record<string, string> = {
+  _endblock: "_block",
+  _endproc: "_proc",
+  _endloop: "_loop",
+  _endif: "_if",
+  _endprotect: "_protect",
+  _endtry: "_try",
+  _endcatch: "_catch",
+  _endlock: "_lock",
+};
 
 const DYNAMIC_DISPATCH = new Set([
   "perform",
@@ -69,6 +70,26 @@ const CALL_SKIP_RECEIVERS = new Set([
   "_thisthread",
 ]);
 
+const VISIBILITY_MARKERS = new Set([
+  "public",
+  "private",
+  "readable",
+  "writable",
+  "writeable",
+]);
+
+const DEFINITION_STARTERS = new Set([
+  "_method",
+  "_endmethod",
+  "_pragma",
+  "_package",
+  "_global",
+  "_proc",
+  "_private",
+  "_iter",
+  "_abstract",
+]);
+
 interface QualifiedName {
   packageName?: string;
   name: string;
@@ -76,8 +97,26 @@ interface QualifiedName {
   column: number;
 }
 
-interface OpenMethod {
-  symbol: MagikSymbol;
+interface InferredType {
+  packageName: string;
+  name: string;
+}
+
+interface OpenBlock {
+  opener: string;
+  closer: string;
+  line: number;
+}
+
+interface CallableScope {
+  symbol: MagikSymbol | undefined;
+  locals: Set<string>;
+  localTypes: Map<string, InferredType>;
+  isMethod: boolean;
+  isProc: boolean;
+  blockBase: number;
+  exemplar?: string;
+  exemplarPackage?: string;
 }
 
 class TokenCursor {
@@ -384,6 +423,99 @@ function lastConsumedLine(cursor: TokenCursor, fallback: number): number {
   return previous?.line ?? fallback;
 }
 
+function isDollar(token: Token | undefined): boolean {
+  return token?.type === "other" && token.value === "$";
+}
+
+function isDefinitionBoundary(token: Token | undefined): boolean {
+  if (!token) {
+    return true;
+  }
+  if (isDollar(token)) {
+    return true;
+  }
+  if (token.type === "keyword" && DEFINITION_STARTERS.has(token.lower)) {
+    return true;
+  }
+  if (token.type === "identifier" && EXEMPLAR_DEFINERS.has(token.lower)) {
+    return true;
+  }
+  if (token.type === "identifier" && token.lower === "def_mixin") {
+    return true;
+  }
+  return false;
+}
+
+function countBracketAnomalies(tokens: Token[]): number {
+  let parens = 0;
+  let braces = 0;
+  let brackets = 0;
+  let anomalies = 0;
+  for (const token of tokens) {
+    if (token.type === "lparen") {
+      parens += 1;
+    } else if (token.type === "rparen") {
+      if (parens === 0) {
+        anomalies += 1;
+      } else {
+        parens -= 1;
+      }
+    } else if (token.type === "lbrace") {
+      braces += 1;
+    } else if (token.type === "rbrace") {
+      if (braces === 0) {
+        anomalies += 1;
+      } else {
+        braces -= 1;
+      }
+    } else if (token.type === "lbracket") {
+      brackets += 1;
+    } else if (token.type === "rbracket") {
+      if (brackets === 0) {
+        anomalies += 1;
+      } else {
+        brackets -= 1;
+      }
+    }
+  }
+  return anomalies + parens + braces + brackets;
+}
+
+function hasExecutableContent(tokens: Token[]): boolean {
+  let sawPackage = false;
+  for (const token of tokens) {
+    if (token.type === "doccomment") {
+      continue;
+    }
+    if (token.type === "keyword" && token.lower === "_package") {
+      sawPackage = true;
+      continue;
+    }
+    if (sawPackage && (token.type === "identifier" || token.type === "symbol")) {
+      sawPackage = false;
+      continue;
+    }
+    if (isDollar(token)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function readProcLabel(cursor: TokenCursor): string | undefined {
+  const at = cursor.peek();
+  if (at?.type === "other" && at.value === "@") {
+    cursor.next();
+    const name = cursor.peek();
+    if (name && (name.type === "identifier" || name.type === "symbol")) {
+      cursor.next();
+      return name.value;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Parse a Magik source file into symbols, dependencies, and mapping confidence.
  */
@@ -398,23 +530,23 @@ export function parseMagikFile(
   let currentPackage = options.defaultPackage ?? "user";
   let pendingPragma: MagikPragma | undefined;
   let pendingDocs: string[] = [];
-  let currentScopeId: string | undefined;
-  let currentExemplar: string | undefined;
-  let currentExemplarPackage: string | undefined;
-  let methodDepth = 0;
-  let locals = new Set<string>();
-  let blockDepth = 0;
   let attemptedDefinitions = 0;
   let dynamicDispatchCount = 0;
   let unresolvedReceivers = 0;
   let unclosedBlocks = 0;
+  let syntaxAnomalies = countBracketAnomalies(tokens);
+  let callCount = 0;
 
   const symbols: MagikSymbol[] = [];
   const dependencies: MagikDependency[] = [];
   const seenEdges = new Set<string>();
   const knownTypes = new Map<string, string>();
   const knownGlobals = new Set<string>();
-  const openMethods: OpenMethod[] = [];
+  const blockStack: OpenBlock[] = [];
+  const scopes: CallableScope[] = [];
+
+  const currentScope = (): CallableScope | undefined => scopes[scopes.length - 1];
+  const currentScopeId = (): string | undefined => currentScope()?.symbol?.id;
 
   const emitSymbol = (symbol: MagikSymbol): void => {
     symbols.push(symbol);
@@ -479,6 +611,212 @@ export function parseMagikFile(
     return symbol;
   };
 
+  const markUnclosed = (symbol: MagikSymbol | undefined, line: number): void => {
+    unclosedBlocks += 1;
+    if (symbol) {
+      symbol.endLine = Math.max(symbol.endLine, line);
+    }
+  };
+
+  const closeBlocksUntil = (predicate: (block: OpenBlock) => boolean, line: number): void => {
+    while (blockStack.length > 0 && !predicate(blockStack[blockStack.length - 1]!)) {
+      const leftover = blockStack.pop()!;
+      markUnclosed(currentScope()?.symbol, Math.max(line, leftover.line));
+    }
+  };
+
+  const closeBlocksToBase = (blockBase: number, line: number): void => {
+    while (blockStack.length > blockBase) {
+      const leftover = blockStack.pop()!;
+      markUnclosed(currentScope()?.symbol, Math.max(line, leftover.line));
+    }
+  };
+
+  const closeOpenMethod = (endLine: number, unmatched: boolean): void => {
+    const scope = currentScope();
+    if (!scope?.isMethod) {
+      return;
+    }
+    closeBlocksToBase(scope.blockBase, endLine);
+    if (scope.symbol) {
+      scope.symbol.endLine = Math.max(scope.symbol.endLine, endLine);
+    }
+    if (unmatched) {
+      unclosedBlocks += 1;
+    }
+    scopes.pop();
+  };
+
+  const closeOpenProc = (endLine: number, unmatched: boolean): void => {
+    const scope = currentScope();
+    if (!scope?.isProc) {
+      return;
+    }
+    closeBlocksToBase(scope.blockBase, endLine);
+    if (scope.symbol) {
+      scope.symbol.endLine = Math.max(scope.symbol.endLine, endLine);
+    }
+    if (unmatched) {
+      unclosedBlocks += 1;
+    }
+    scopes.pop();
+  };
+
+  const recoverBeforeMethod = (line: number): void => {
+    while (currentScope()?.isProc) {
+      closeOpenProc(Math.max(line - 1, currentScope()?.symbol?.startLine ?? line), true);
+    }
+    if (currentScope()?.isMethod) {
+      closeOpenMethod(Math.max(line - 1, currentScope()?.symbol?.startLine ?? line), true);
+    }
+  };
+
+  const addLocal = (name: string, inferred?: InferredType): void => {
+    const scope = currentScope();
+    if (!scope) {
+      return;
+    }
+    scope.locals.add(name.toLowerCase());
+    if (inferred) {
+      scope.localTypes.set(name.toLowerCase(), inferred);
+    }
+  };
+
+  const inferAssignedType = (): InferredType | undefined => {
+    const start = cursor.position;
+    const token = cursor.peek();
+    if (!token) {
+      return undefined;
+    }
+
+    if (token.type === "keyword" && (token.lower === "_clone" || token.lower === "_self")) {
+      const scope = currentScope();
+      if (scope?.exemplar) {
+        return {
+          packageName: scope.exemplarPackage ?? currentPackage,
+          name: scope.exemplar,
+        };
+      }
+      return undefined;
+    }
+
+    const receiver = readQualifiedName(cursor);
+    if (!receiver) {
+      cursor.seek(start);
+      return undefined;
+    }
+
+    const lower = receiver.name.toLowerCase();
+    const scopedType = currentScope()?.localTypes.get(lower);
+    if (scopedType && cursor.peek()?.type !== "dot") {
+      cursor.seek(start);
+      return scopedType;
+    }
+
+    if (cursor.peek()?.type === "dot") {
+      cursor.next();
+      const method = cursor.peek();
+      cursor.seek(start);
+      if (method && (method.type === "identifier" || method.type === "symbol")) {
+        const methodName = method.lower;
+        if (methodName === "new" || methodName === "clone" || methodName.startsWith("new_")) {
+          return {
+            packageName: resolvePackage(
+              receiver.packageName,
+              knownTypes.get(lower) ?? currentPackage,
+            ),
+            name: receiver.name,
+          };
+        }
+      }
+      return undefined;
+    }
+
+    cursor.seek(start);
+    if (knownTypes.has(lower) || receiver.packageName) {
+      return {
+        packageName: resolvePackage(
+          receiver.packageName,
+          knownTypes.get(lower) ?? currentPackage,
+        ),
+        name: receiver.name,
+      };
+    }
+    return scopedType;
+  };
+
+  const consumeExpressionEndLine = (fallback: number): number => {
+    let depth = 0;
+    let lastLine = fallback;
+    while (!cursor.eof()) {
+      const token = cursor.peek();
+      if (!token) {
+        break;
+      }
+      if (depth === 0 && isDefinitionBoundary(token)) {
+        break;
+      }
+      cursor.next();
+      lastLine = token.line;
+      if (token.type === "lparen" || token.type === "lbrace" || token.type === "lbracket") {
+        depth += 1;
+      } else if (token.type === "rparen" || token.type === "rbrace" || token.type === "rbracket") {
+        depth = Math.max(0, depth - 1);
+        if (depth === 0 && (token.type === "rparen" || token.type === "rbrace")) {
+          const next = cursor.peek();
+          if (!next || isDefinitionBoundary(next) || next.line > token.line) {
+            break;
+          }
+        }
+      }
+    }
+    return lastLine;
+  };
+
+  const skipUntilCurrentCall = (): boolean => {
+    if (cursor.peek()?.type === "rparen") {
+      cursor.next();
+      return true;
+    }
+    let depth = 1;
+    while (!cursor.eof() && depth > 0) {
+      const upcoming = cursor.peek();
+      if (depth === 1 && isDefinitionBoundary(upcoming) && upcoming?.type !== "rparen") {
+        syntaxAnomalies += 1;
+        return false;
+      }
+      const token = cursor.next()!;
+      if (token.type === "lparen") {
+        depth += 1;
+      } else if (token.type === "rparen") {
+        depth -= 1;
+      }
+    }
+    if (depth > 0) {
+      syntaxAnomalies += 1;
+      return false;
+    }
+    return true;
+  };
+
+  const readVisibilityFromCall = (): "public" | "private" | undefined => {
+    const start = cursor.position;
+    let visibility: "public" | "private" | undefined;
+    let depth = 1;
+    while (!cursor.eof() && depth > 0) {
+      const token = cursor.next()!;
+      if (token.type === "lparen") {
+        depth += 1;
+      } else if (token.type === "rparen") {
+        depth -= 1;
+      } else if (token.type === "symbol" && VISIBILITY_MARKERS.has(token.lower)) {
+        visibility = token.lower === "private" ? "private" : "public";
+      }
+    }
+    cursor.seek(start);
+    return visibility;
+  };
+
   while (!cursor.eof()) {
     const token = cursor.peek();
     if (!token) {
@@ -509,23 +847,7 @@ export function parseMagikFile(
     }
 
     if (token.type === "keyword" && token.lower === "_global") {
-      attemptedDefinitions += 1;
-      const start = cursor.next()!;
-      const nameToken = cursor.peek();
-      if (nameToken && (nameToken.type === "identifier" || nameToken.type === "symbol")) {
-        cursor.next();
-        emitSymbol(
-          decorateSymbol({
-            id: symbolId(currentPackage, nameToken.value),
-            name: nameToken.value,
-            packageName: currentPackage,
-            kind: "global",
-            line: nameToken.line,
-            startLine: start.line,
-            endLine: nameToken.line,
-          }),
-        );
-      }
+      parseGlobal();
       continue;
     }
 
@@ -543,66 +865,96 @@ export function parseMagikFile(
         }
       }
       if (cursor.peek()?.type === "keyword" && cursor.peek()?.lower === "_method") {
+        recoverBeforeMethod(startLine);
         parseMethod(modifiers, startLine);
+        continue;
+      }
+      if (cursor.peek()?.type === "keyword" && cursor.peek()?.lower === "_proc") {
+        parseProc({
+          modifiers,
+          startLine,
+          asScope: scopes.length === 0,
+        });
         continue;
       }
       continue;
     }
 
     if (token.type === "keyword" && token.lower === "_method") {
+      recoverBeforeMethod(token.line);
       parseMethod({ isPrivate: false, isIter: false, isAbstract: false }, token.line);
       continue;
     }
 
     if (token.type === "keyword" && token.lower === "_endmethod") {
       const end = cursor.next()!;
-      if (methodDepth > 0) {
-        methodDepth -= 1;
+      if (currentScope()?.isMethod) {
+        closeBlocksUntil(() => false, end.line);
+        closeOpenMethod(end.line, false);
       } else {
         unclosedBlocks += 1;
-      }
-      const open = openMethods.pop();
-      if (open) {
-        open.symbol.endLine = end.line;
-      }
-      if (methodDepth === 0) {
-        currentScopeId = undefined;
-        currentExemplar = undefined;
-        currentExemplarPackage = undefined;
-        locals = new Set();
+        syntaxAnomalies += 1;
       }
       pendingDocs = [];
       continue;
     }
 
-    if (token.type === "keyword" && BLOCK_OPENERS.has(token.lower)) {
-      blockDepth += 1;
-      cursor.next();
+    if (token.type === "keyword" && token.lower === "_proc") {
+      parseProc({
+        modifiers: { isPrivate: false, isIter: false, isAbstract: false },
+        startLine: token.line,
+        asScope: scopes.length === 0,
+      });
       continue;
     }
 
-    if (token.type === "keyword" && BLOCK_CLOSERS.has(token.lower)) {
-      if (blockDepth > 0) {
-        blockDepth -= 1;
+    if (token.type === "keyword" && token.lower === "_endproc") {
+      const end = cursor.next()!;
+      const hasProc = blockStack.some((block) => block.opener === "_proc");
+      if (hasProc) {
+        closeBlocksUntil((block) => block.opener === "_proc", end.line);
+        blockStack.pop();
       } else {
         unclosedBlocks += 1;
+        syntaxAnomalies += 1;
       }
+      if (currentScope()?.isProc) {
+        closeOpenProc(end.line, false);
+      }
+      continue;
+    }
+
+    if (token.type === "keyword" && (token.lower === "_try" || token.lower === "_catch")) {
+      parseConditionBinder(token.lower);
+      continue;
+    }
+
+    if (token.type === "keyword" && BLOCK_CLOSERS[token.lower]) {
+      openBlock(token);
+      continue;
+    }
+
+    if (token.type === "keyword" && BLOCK_CLOSER_TO_OPENER[token.lower]) {
+      closeBlock(token);
+      continue;
+    }
+
+    if (token.type === "keyword" && token.lower === "_for") {
+      parseForLocals();
+      continue;
+    }
+
+    if (token.type === "keyword" && token.lower === "_handling") {
       cursor.next();
       continue;
     }
 
     if (
-      methodDepth > 0 &&
+      currentScope() &&
       token.type === "keyword" &&
       LOCAL_DECLARATORS.has(token.lower)
     ) {
-      cursor.next();
-      while (cursor.peek()?.type === "identifier" || cursor.peek()?.type === "comma") {
-        const local = cursor.next()!;
-        if (local.type === "identifier") {
-          locals.add(local.lower);
-        }
-      }
+      parseLocalDeclaration();
       continue;
     }
 
@@ -627,14 +979,17 @@ export function parseMagikFile(
       ) {
         cursor.next();
         const definer = cursor.next()!;
-        parseSharedDefinition(receiver, SHARED_DEFINERS[definer.lower]!, definer.line);
+        parseSharedDefinition(receiver, SHARED_DEFINERS[definer.lower]!, definer.line, definer.value);
         continue;
       }
       cursor.seek(saved);
     }
 
-    if (methodDepth > 0 && currentScopeId) {
+    if (currentScopeId()) {
       if (tryEmitCall()) {
+        continue;
+      }
+      if (tryEmitSlotAssignment()) {
         continue;
       }
     }
@@ -643,27 +998,33 @@ export function parseMagikFile(
     cursor.next();
   }
 
-  if (methodDepth > 0) {
-    unclosedBlocks += methodDepth;
-    for (const open of openMethods) {
-      open.symbol.endLine = Math.max(open.symbol.endLine, lastConsumedLine(cursor, open.symbol.startLine));
-    }
+  while (currentScope()?.isProc) {
+    closeOpenProc(lastConsumedLine(cursor, currentScope()?.symbol?.startLine ?? 1), true);
   }
-  if (blockDepth > 0) {
-    unclosedBlocks += blockDepth;
+  while (currentScope()?.isMethod) {
+    closeOpenMethod(lastConsumedLine(cursor, currentScope()?.symbol?.startLine ?? 1), true);
+  }
+  if (blockStack.length > 0) {
+    unclosedBlocks += blockStack.length;
+    blockStack.length = 0;
   }
 
   const mappedDefinitions = symbols.length;
   const pragmaCount = symbols.filter((symbol) => symbol.pragma).length;
+  const executable = hasExecutableContent(tokens);
+  const unmappedExecutable = mappedDefinitions === 0 && executable ? 1 : 0;
   const confidence = estimateMagikMappingConfidence(
     {
-      totalDefinitions: Math.max(attemptedDefinitions, mappedDefinitions),
+      totalDefinitions: Math.max(attemptedDefinitions, mappedDefinitions, unmappedExecutable),
       mappedDefinitions,
       dynamicDispatchCount,
       unresolvedReceivers,
       unclosedBlocks,
       pragmaCoverage:
         mappedDefinitions === 0 ? 1 : Number((pragmaCount / mappedDefinitions).toFixed(2)),
+      syntaxAnomalies,
+      callCount,
+      unmappedExecutable,
     },
     options.confidenceThresholds,
   );
@@ -676,16 +1037,252 @@ export function parseMagikFile(
     confidence,
   };
 
+  function openBlock(token: Token): void {
+    const closer = BLOCK_CLOSERS[token.lower];
+    if (!closer) {
+      cursor.next();
+      return;
+    }
+    blockStack.push({ opener: token.lower, closer, line: token.line });
+    cursor.next();
+  }
+
+  function closeBlock(token: Token): void {
+    const expectedOpener = BLOCK_CLOSER_TO_OPENER[token.lower];
+    cursor.next();
+    if (!expectedOpener) {
+      return;
+    }
+    const top = blockStack[blockStack.length - 1];
+    if (top?.opener === expectedOpener) {
+      blockStack.pop();
+      return;
+    }
+    const matchIndex = [...blockStack].reverse().findIndex((block) => block.opener === expectedOpener);
+    if (matchIndex === -1) {
+      unclosedBlocks += 1;
+      syntaxAnomalies += 1;
+      return;
+    }
+    const removeCount = matchIndex + 1;
+    for (let i = 0; i < removeCount; i += 1) {
+      const leftover = blockStack.pop();
+      if (leftover && leftover.opener !== expectedOpener) {
+        markUnclosed(currentScope()?.symbol, token.line);
+      }
+    }
+  }
+
+  function parseForLocals(): void {
+    cursor.next();
+    while (!cursor.eof()) {
+      const current = cursor.peek();
+      if (!current || current.lower === "_over" || current.lower === "_loop") {
+        break;
+      }
+      if (current.type === "identifier") {
+        addLocal(current.value);
+      }
+      cursor.next();
+    }
+  }
+
+  function parseConditionBinder(_keyword: string): void {
+    const opener = cursor.next()!;
+    const closer = BLOCK_CLOSERS[opener.lower];
+    if (closer) {
+      blockStack.push({ opener: opener.lower, closer, line: opener.line });
+    }
+    if (cursor.peek()?.type === "keyword" && cursor.peek()?.lower === "_with") {
+      cursor.next();
+      const binder = cursor.peek();
+      if (binder?.type === "identifier") {
+        addLocal(binder.value);
+        cursor.next();
+      }
+    }
+  }
+
+  function parseLocalDeclaration(): void {
+    cursor.next();
+    const names: string[] = [];
+    while (cursor.peek()?.type === "identifier" || cursor.peek()?.type === "comma") {
+      const local = cursor.next()!;
+      if (local.type === "identifier") {
+        names.push(local.value);
+        addLocal(local.value);
+      }
+    }
+    if (names.length === 1 && cursor.peek()?.type === "assign") {
+      cursor.next();
+      const inferred = inferAssignedType();
+      if (inferred) {
+        addLocal(names[0]!, inferred);
+      }
+    }
+  }
+
+  function parseGlobal(): void {
+    attemptedDefinitions += 1;
+    const start = cursor.next()!;
+    const nameToken = cursor.peek();
+    if (!nameToken || (nameToken.type !== "identifier" && nameToken.type !== "symbol")) {
+      syntaxAnomalies += 1;
+      return;
+    }
+    cursor.next();
+    const pragma = takePragma();
+    const symbol = decorateSymbol(
+      {
+        id: symbolId(currentPackage, nameToken.value),
+        name: nameToken.value,
+        packageName: currentPackage,
+        kind: "global",
+        line: nameToken.line,
+        startLine: start.line,
+        endLine: nameToken.line,
+        ...(pragma ? { pragma } : {}),
+      },
+      {
+        startColumn: start.column,
+        signature: `_global ${nameToken.value}`,
+      },
+    );
+    emitSymbol(symbol);
+
+    if (cursor.peek()?.type !== "assign") {
+      return;
+    }
+    cursor.next();
+
+    const modifiers = { isPrivate: false, isIter: false, isAbstract: false };
+    while (cursor.peek()?.type === "keyword" && METHOD_MODIFIERS.has(cursor.peek()!.lower)) {
+      const modifier = cursor.next()!;
+      if (modifier.lower === "_private") {
+        modifiers.isPrivate = true;
+        symbol.isPrivate = true;
+        symbol.visibility = "private";
+      } else if (modifier.lower === "_iter") {
+        modifiers.isIter = true;
+        symbol.isIter = true;
+      } else if (modifier.lower === "_abstract") {
+        modifiers.isAbstract = true;
+        symbol.isAbstract = true;
+      }
+    }
+
+    if (cursor.peek()?.type === "keyword" && cursor.peek()?.lower === "_proc") {
+      parseProc({
+        modifiers,
+        startLine: start.line,
+        asScope: true,
+        existingSymbol: symbol,
+      });
+      return;
+    }
+
+    symbol.endLine = consumeExpressionEndLine(nameToken.line);
+  }
+
+  function parseProc(options: {
+    modifiers: { isPrivate: boolean; isIter: boolean; isAbstract: boolean };
+    startLine: number;
+    asScope: boolean;
+    existingSymbol?: MagikSymbol;
+  }): void {
+    const procKeyword = cursor.next()!;
+    blockStack.push({ opener: "_proc", closer: "_endproc", line: procKeyword.line });
+    const label = readProcLabel(cursor);
+    const params = collectParameterSignature(cursor);
+
+    let symbol = options.existingSymbol;
+    if (!symbol && options.asScope && (label || options.modifiers.isPrivate || options.modifiers.isIter)) {
+      attemptedDefinitions += 1;
+      const name = label ?? `anonymous_proc_${procKeyword.line}`;
+      const pragma = takePragma();
+      symbol = decorateSymbol(
+        {
+          id: symbolId(currentPackage, name),
+          name,
+          packageName: currentPackage,
+          kind: "global",
+          line: procKeyword.line,
+          startLine: options.startLine,
+          endLine: procKeyword.line,
+          ...(pragma ? { pragma } : {}),
+        },
+        {
+          startColumn: procKeyword.column,
+        },
+      );
+      emitSymbol(symbol);
+    }
+
+    if (symbol) {
+      const modifierPrefix = [
+        options.modifiers.isPrivate ? "_private" : "",
+        options.modifiers.isIter ? "_iter" : "",
+        options.modifiers.isAbstract ? "_abstract" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      symbol.signature = `${modifierPrefix ? `${modifierPrefix} ` : ""}_global ${symbol.name} << _proc${
+        label ? ` @${label}` : ""
+      }${params.signature}`;
+      if (options.modifiers.isPrivate) {
+        symbol.isPrivate = true;
+        symbol.visibility = "private";
+      }
+      if (options.modifiers.isIter) {
+        symbol.isIter = true;
+      }
+    }
+
+    const parent = currentScope();
+    const locals = new Set(parent?.locals ?? []);
+    for (const local of params.locals) {
+      locals.add(local);
+    }
+    const localTypes = new Map(parent?.localTypes ?? []);
+
+    if (options.asScope || symbol) {
+      scopes.push({
+        symbol,
+        locals,
+        localTypes,
+        isMethod: false,
+        isProc: true,
+        blockBase: blockStack.length - 1,
+        exemplar: parent?.exemplar,
+        exemplarPackage: parent?.exemplarPackage,
+      });
+      return;
+    }
+
+    scopes.push({
+      symbol: parent?.symbol,
+      locals,
+      localTypes,
+      isMethod: false,
+      isProc: true,
+      blockBase: blockStack.length - 1,
+      exemplar: parent?.exemplar,
+      exemplarPackage: parent?.exemplarPackage,
+    });
+  }
+
   function parseExemplar(): void {
     attemptedDefinitions += 1;
     const definer = cursor.next()!;
     if (cursor.peek()?.type !== "lparen") {
+      syntaxAnomalies += 1;
       return;
     }
     cursor.next();
     const name = readQualifiedName(cursor);
     if (!name) {
       skipUntilMatchingParen(cursor);
+      syntaxAnomalies += 1;
       return;
     }
 
@@ -747,12 +1344,14 @@ export function parseMagikFile(
     attemptedDefinitions += 1;
     const definer = cursor.next()!;
     if (cursor.peek()?.type !== "lparen") {
+      syntaxAnomalies += 1;
       return;
     }
     cursor.next();
     const name = readQualifiedName(cursor);
     if (!name) {
       skipUntilMatchingParen(cursor);
+      syntaxAnomalies += 1;
       return;
     }
 
@@ -810,6 +1409,7 @@ export function parseMagikFile(
     const methodKeyword = cursor.next()!;
     const receiver = readQualifiedName(cursor);
     if (!receiver) {
+      syntaxAnomalies += 1;
       return;
     }
 
@@ -822,6 +1422,7 @@ export function parseMagikFile(
     }
 
     if (!methodName) {
+      syntaxAnomalies += 1;
       return;
     }
 
@@ -863,6 +1464,13 @@ export function parseMagikFile(
     if (modifiers.isAbstract) {
       symbol.isAbstract = true;
     }
+    if (methodName.name.endsWith("<<")) {
+      const valueParam = cursor.peek();
+      if (valueParam?.type === "identifier") {
+        params.locals.add(valueParam.lower);
+        cursor.next();
+      }
+    }
     emitSymbol(symbol);
     emitEdge({
       sourceId: symbolId(packageName, receiver.name),
@@ -872,28 +1480,41 @@ export function parseMagikFile(
     });
     knownTypes.set(receiver.name.toLowerCase(), packageName);
 
-    locals = params.locals;
-    currentScopeId = id;
-    currentExemplar = receiver.name;
-    currentExemplarPackage = packageName;
-    methodDepth += 1;
-    openMethods.push({ symbol });
+    scopes.push({
+      symbol,
+      locals: params.locals,
+      localTypes: new Map(),
+      isMethod: true,
+      isProc: false,
+      blockBase: blockStack.length,
+      exemplar: receiver.name,
+      exemplarPackage: packageName,
+    });
   }
 
   function parseSharedDefinition(
     receiver: QualifiedName,
     kind: MagikSymbolKind,
     line: number,
+    definerName: string,
   ): void {
     attemptedDefinitions += 1;
     if (cursor.peek()?.type === "lparen") {
       cursor.next();
-    }
-    const name = readQualifiedName(cursor);
-    if (!name) {
+    } else {
+      syntaxAnomalies += 1;
       return;
     }
+    const nameToken = cursor.peek();
+    const name = readQualifiedName(cursor);
+    if (!name || nameToken?.type !== "symbol" || VISIBILITY_MARKERS.has(name.name.toLowerCase())) {
+      skipUntilCurrentCall();
+      syntaxAnomalies += 1;
+      return;
+    }
+    const visibility = readVisibilityFromCall();
     const packageName = resolvePackage(receiver.packageName, currentPackage);
+    const pragma = takePragma();
     const symbol = decorateSymbol(
       {
         id: `${packageName}:${receiver.name}.${name.name}`,
@@ -903,20 +1524,107 @@ export function parseMagikFile(
         line: name.line || line,
         startLine: receiver.line,
         endLine: name.line || line,
+        ...(pragma ? { pragma } : {}),
       },
       {
-        signature: `${receiver.name}.${kind}(:${name.name})`,
+        signature: `${receiver.name}.${definerName}(:${name.name})`,
         containerId: symbolId(packageName, receiver.name),
       },
     );
+    if (visibility) {
+      symbol.visibility = visibility;
+      if (visibility === "private") {
+        symbol.isPrivate = true;
+      }
+    }
     emitSymbol(symbol);
     knownTypes.set(receiver.name.toLowerCase(), packageName);
+    skipUntilCurrentCall();
+    symbol.endLine = lastConsumedLine(cursor, symbol.startLine);
+  }
+
+  function tryEmitSlotAssignment(): boolean {
+    const start = cursor.position;
+    const token = cursor.peek();
+    const scope = currentScope();
+    if (!token || !scope?.symbol) {
+      return false;
+    }
+
+    if (token.type === "dot") {
+      cursor.next();
+      const slot = readMethodName(cursor);
+      if (slot && slot.name.endsWith("<<")) {
+        const pkg = scope.exemplarPackage ?? currentPackage;
+        const exemplar = scope.exemplar ?? "_self";
+        emitEdge({
+          sourceId: scope.symbol.id,
+          targetId: methodId(pkg, exemplar, slot.name),
+          kind: "calls",
+          line: slot.line,
+          variant: "assignment",
+        });
+        consumeAssignmentRhs();
+        return true;
+      }
+      cursor.seek(start);
+      return false;
+    }
+
+    if (token.type === "identifier" || token.type === "keyword") {
+      const receiver = readQualifiedName(cursor);
+      if (receiver && cursor.peek()?.type === "dot") {
+        cursor.next();
+        const slot = readMethodName(cursor);
+        if (slot?.name.endsWith("<<")) {
+          const resolved = resolveReceiver(receiver);
+          emitEdge({
+            sourceId: scope.symbol.id,
+            targetId: resolved.targetPrefix + slot.name,
+            kind: "calls",
+            line: slot.line,
+            variant: "assignment",
+          });
+          consumeAssignmentRhs();
+          return true;
+        }
+      }
+      cursor.seek(start);
+    }
+
+    return false;
+  }
+
+  function consumeAssignmentRhs(): void {
+    const startLine = cursor.peek(-1)?.line ?? cursor.peek()?.line ?? 1;
+    let depth = 0;
+    while (!cursor.eof()) {
+      const token = cursor.peek();
+      if (!token) {
+        break;
+      }
+      if (
+        depth === 0 &&
+        (isDollar(token) ||
+          token.line > startLine ||
+          isDefinitionBoundary(token))
+      ) {
+        break;
+      }
+      cursor.next();
+      if (token.type === "lparen" || token.type === "lbrace" || token.type === "lbracket") {
+        depth += 1;
+      } else if (token.type === "rparen" || token.type === "rbrace" || token.type === "rbracket") {
+        depth = Math.max(0, depth - 1);
+      }
+    }
   }
 
   function tryEmitCall(): boolean {
     const start = cursor.position;
     const token = cursor.peek();
-    if (!token || !currentScopeId) {
+    const scope = currentScope();
+    if (!token || !scope?.symbol) {
       return false;
     }
 
@@ -927,7 +1635,11 @@ export function parseMagikFile(
         token.lower.endsWith("!perform")) &&
       cursor.peek(1)?.type === "lparen"
     ) {
-      return emitDynamicDispatch(undefined, currentExemplarPackage ?? currentPackage, currentExemplar ?? "_self");
+      return emitDynamicDispatch(
+        undefined,
+        scope.exemplarPackage ?? currentPackage,
+        scope.exemplar ?? scope.symbol.name,
+      );
     }
 
     if (token.type === "keyword" && (token.lower === "_self" || token.lower === "_clone")) {
@@ -941,20 +1653,29 @@ export function parseMagikFile(
           cursor.next();
           return emitDynamicDispatch(
             undefined,
-            currentExemplarPackage ?? currentPackage,
-            currentExemplar ?? "_self",
+            scope.exemplarPackage ?? currentPackage,
+            scope.exemplar ?? scope.symbol.name,
           );
         }
         if (method && isCallSite(method.name)) {
-          const pkg = currentExemplarPackage ?? currentPackage;
-          const exemplar = currentExemplar ?? "_self";
-          emitEdge({
-            sourceId: currentScopeId,
-            targetId: methodId(pkg, exemplar, method.name),
-            kind: "calls",
-            line: method.line,
-          });
+          const pkg = scope.exemplarPackage ?? currentPackage;
+          const exemplar = scope.exemplar ?? "_self";
+          emitCallEdge(scope.symbol.id, methodId(pkg, exemplar, method.name), method.line, method.name);
           return true;
+        }
+        if (method && cursor.peek()?.type === "dot") {
+          cursor.next();
+          const chained = readMethodName(cursor);
+          if (chained && isCallSite(chained.name)) {
+            emitCallEdge(
+              scope.symbol.id,
+              `var:${method.name}.${chained.name}`,
+              chained.line,
+              chained.name,
+              "variable",
+            );
+            return true;
+          }
         }
       }
       cursor.seek(start);
@@ -980,15 +1701,10 @@ export function parseMagikFile(
         if (method && isCallSite(method.name)) {
           const pkg = resolvePackage(
             parentPackage,
-            currentExemplarPackage ?? currentPackage,
+            scope.exemplarPackage ?? currentPackage,
           );
-          const targetExemplar = parentName ?? currentExemplar ?? "_super";
-          emitEdge({
-            sourceId: currentScopeId,
-            targetId: methodId(pkg, targetExemplar, method.name),
-            kind: "calls",
-            line: method.line,
-          });
+          const targetExemplar = parentName ?? scope.exemplar ?? "_super";
+          emitCallEdge(scope.symbol.id, methodId(pkg, targetExemplar, method.name), method.line, method.name);
           return true;
         }
       }
@@ -1002,27 +1718,36 @@ export function parseMagikFile(
         cursor.next();
         const method = readMethodName(cursor);
         if (method && DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
-          const pkg = resolvePackage(
-            receiver.packageName,
-            knownTypes.get(receiver.name.toLowerCase()) ?? currentPackage,
-          );
-          return emitDynamicDispatch(receiver, pkg, receiver.name);
+          const resolved = resolveReceiver(receiver);
+          return emitDynamicDispatch(receiver, resolved.packageName, resolved.exemplar);
         }
         if (method && isCallSite(method.name) && isCallableReceiver(receiver)) {
-          const pkg = resolvePackage(
-            receiver.packageName,
-            knownTypes.get(receiver.name.toLowerCase()) ?? currentPackage,
-          );
-          if (!isResolvedReceiver(receiver)) {
+          const resolved = resolveReceiver(receiver);
+          if (resolved.unresolved) {
             unresolvedReceivers += 1;
           }
-          emitEdge({
-            sourceId: currentScopeId,
-            targetId: methodId(pkg, receiver.name, method.name),
-            kind: "calls",
-            line: method.line,
-          });
+          emitCallEdge(
+            scope.symbol.id,
+            resolved.targetPrefix + method.name,
+            method.line,
+            method.name,
+            resolved.variant,
+          );
           return true;
+        }
+        if (method && cursor.peek()?.type === "dot") {
+          cursor.next();
+          const chained = readMethodName(cursor);
+          if (chained && isCallSite(chained.name)) {
+            emitCallEdge(
+              scope.symbol.id,
+              `var:${method.name}.${chained.name}`,
+              chained.line,
+              chained.name,
+              "variable",
+            );
+            return true;
+          }
         }
       }
       cursor.seek(start);
@@ -1031,32 +1756,76 @@ export function parseMagikFile(
     return false;
   }
 
+  function emitCallEdge(
+    sourceId: string,
+    targetId: string,
+    line: number,
+    methodName: string,
+    variant?: string,
+  ): void {
+    const assignment = methodName.endsWith("<<");
+    emitEdge({
+      sourceId,
+      targetId,
+      kind: "calls",
+      line,
+      ...(assignment ? { variant: "assignment" } : variant ? { variant } : {}),
+    });
+    if (!assignment) {
+      callCount += 1;
+    } else {
+      consumeAssignmentRhs();
+    }
+  }
+
   function emitDynamicDispatch(
     receiver: QualifiedName | undefined,
     packageName: string,
     exemplar: string,
   ): boolean {
     dynamicDispatchCount += 1;
-    cursor.next();
+    callCount += 1;
+    if (cursor.peek()?.type === "identifier") {
+      cursor.next();
+    }
     if (cursor.peek()?.type !== "lparen") {
       return true;
     }
     cursor.next();
     const message = cursor.peek();
-    if (message?.type === "symbol") {
-      const methodName = message.value;
+    const next = cursor.peek(1);
+    const literalMessage =
+      message?.type === "symbol" &&
+      next &&
+      (next.type === "comma" || next.type === "rparen");
+
+    if (literalMessage && message) {
       cursor.next();
       emitEdge({
-        sourceId: currentScopeId!,
-        targetId: methodId(packageName, exemplar, methodName),
+        sourceId: currentScopeId()!,
+        targetId: methodId(packageName, exemplar, message.value),
         kind: "calls",
         line: message.line,
         variant: "dynamic",
       });
     } else {
       unresolvedReceivers += 1;
+      const line = message?.line ?? cursor.peek(-1)?.line ?? 1;
+      const label =
+        message?.type === "identifier"
+          ? message.value
+          : message?.type === "symbol"
+            ? `${message.value}+`
+            : "computed";
+      emitEdge({
+        sourceId: currentScopeId()!,
+        targetId: `dynamic:${label}`,
+        kind: "calls",
+        line,
+        variant: "dynamic-unresolved",
+      });
     }
-    if (receiver && !isResolvedReceiver(receiver)) {
+    if (receiver && resolveReceiver(receiver).unresolved) {
       unresolvedReceivers += 1;
     }
     return true;
@@ -1071,36 +1840,70 @@ export function parseMagikFile(
 
   function isCallableReceiver(receiver: QualifiedName): boolean {
     const lower = receiver.name.toLowerCase();
-    if (locals.has(lower) || CALL_SKIP_RECEIVERS.has(lower)) {
+    if (CALL_SKIP_RECEIVERS.has(lower)) {
       return false;
     }
     return true;
   }
 
-  function isResolvedReceiver(receiver: QualifiedName): boolean {
+  function resolveReceiver(receiver: QualifiedName): {
+    packageName: string;
+    exemplar: string;
+    targetPrefix: string;
+    unresolved: boolean;
+    variant?: string;
+  } {
     const lower = receiver.name.toLowerCase();
+    const scope = currentScope();
+    const inferred = scope?.localTypes.get(lower);
+    if (inferred) {
+      return {
+        packageName: inferred.packageName,
+        exemplar: inferred.name,
+        targetPrefix: `${inferred.packageName}:${inferred.name}.`,
+        unresolved: false,
+      };
+    }
+    if (scope?.locals.has(lower)) {
+      return {
+        packageName: currentPackage,
+        exemplar: receiver.name,
+        targetPrefix: `var:${receiver.name}.`,
+        unresolved: false,
+        variant: "variable",
+      };
+    }
     if (receiver.packageName) {
-      return true;
+      return {
+        packageName: receiver.packageName,
+        exemplar: receiver.name,
+        targetPrefix: `${receiver.packageName}:${receiver.name}.`,
+        unresolved: false,
+      };
     }
     if (knownTypes.has(lower) || knownGlobals.has(lower)) {
-      return true;
+      const pkg = knownTypes.get(lower) ?? currentPackage;
+      return {
+        packageName: pkg,
+        exemplar: receiver.name,
+        targetPrefix: `${pkg}:${receiver.name}.`,
+        unresolved: false,
+      };
     }
-    return Boolean(currentExemplar && lower === currentExemplar.toLowerCase());
-  }
-
-  function skipUntilCurrentCall(): void {
-    if (cursor.peek()?.type === "rparen") {
-      cursor.next();
-      return;
+    if (scope?.exemplar && lower === scope.exemplar.toLowerCase()) {
+      const pkg = scope.exemplarPackage ?? currentPackage;
+      return {
+        packageName: pkg,
+        exemplar: scope.exemplar,
+        targetPrefix: `${pkg}:${scope.exemplar}.`,
+        unresolved: false,
+      };
     }
-    let depth = 1;
-    while (!cursor.eof() && depth > 0) {
-      const token = cursor.next()!;
-      if (token.type === "lparen") {
-        depth += 1;
-      } else if (token.type === "rparen") {
-        depth -= 1;
-      }
-    }
+    return {
+      packageName: currentPackage,
+      exemplar: receiver.name,
+      targetPrefix: `${currentPackage}:${receiver.name}.`,
+      unresolved: true,
+    };
   }
 }

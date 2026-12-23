@@ -12,6 +12,7 @@ export type MagikSymbolKind =
   | "shared_variable"
   | "property"
   | "slot_access"
+  | "pseudo_slot"
   | "global"
   | "load_list";
 
@@ -79,6 +80,9 @@ export interface MagikConfidenceMetrics {
   unresolvedReceivers: number;
   unclosedBlocks: number;
   pragmaCoverage: number;
+  syntaxAnomalies: number;
+  callCount: number;
+  unmappedExecutable: number;
 }
 
 export interface MagikMappingConfidence {
