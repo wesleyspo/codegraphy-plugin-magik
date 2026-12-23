@@ -1,0 +1,111 @@
+{
+  "name": "codegraphy-plugin-magik",
+  "version": "1.1.0",
+  "description": "GE Smallworld Magik static analysis plugin for CodeGraphy (.magik, module.def, product.def, and load_list.txt)",
+  "license": "MIT",
+  "author": "Wesley Silva de Oliveira",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "codegraphy-plugin-magik-audit": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "prompts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": "^22.14.0 || >=23.6.0"
+  },
+  "keywords": [
+    "codegraphy",
+    "codegraphy-plugin",
+    "magik",
+    "smallworld",
+    "ge-smallworld",
+    "static-analysis"
+  ],
+  "scripts": {
+    "build": "tsc && node -e \"const fs=require('node:fs'); const p='dist/cli.js'; const s=fs.readFileSync(p,'utf8'); if(!s.startsWith('#!')) fs.writeFileSync(p, '#!/usr/bin/env node\\n'+s);\"",
+    "audit": "node dist/cli.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@codegraphy-dev/plugin-api": ">=8.0.0"
+  },
+  "devDependencies": {
+    "@codegraphy-dev/plugin-api": "^8.0.0",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
+  },
+  "codegraphy": {
+    "plugins": [
+      {
+        "id": "codegraphy.magik",
+        "name": "GE Smallworld Magik",
+        "host": "core",
+        "entry": "./dist/index.js",
+        "apiVersion": "^4.0.0",
+        "data": {
+          "defaultOptions": {
+            "defaultPackage": "user",
+            "includeModuleDef": true,
+            "includeLoadList": true,
+            "extensions": [
+              ".magik",
+              ".def",
+              ".txt"
+            ]
+          },
+          "updateImpact": {
+            "toggle": "reanalyze-plugin-files",
+            "defaultSetting": "reanalyze-plugin-files"
+          },
+          "supportedExtensions": [
+            ".magik",
+            ".def",
+            ".txt"
+          ],
+          "defaultFilters": [
+            "**/images/**",
+            "**/*.msf",
+            "**/*.mf"
+          ],
+          "sources": [
+            {
+              "id": "inherits",
+              "name": "Inheritance",
+              "description": "Exemplar or mixin parent list"
+            },
+            {
+              "id": "defines_method",
+              "name": "Method definition",
+              "description": "Exemplar or mixin defines a Magik method"
+            },
+            {
+              "id": "calls",
+              "name": "Method calls",
+              "description": "_self, _super, and qualified Magik method calls"
+            },
+            {
+              "id": "requires_module",
+              "name": "Module requires",
+              "description": "module.def and product.def dependency sections"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
