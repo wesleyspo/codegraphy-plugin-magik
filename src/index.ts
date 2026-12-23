@@ -1,6 +1,8 @@
 /// <reference path="../plugin-api.d.ts" />
 import type {
   GraphMetadata,
+  IAnalysisFile,
+  IAnalysisNode,
   IAnalysisRelation,
   IAnalysisSymbol,
   IFileAnalysisResult,
@@ -11,6 +13,13 @@ import type {
   IPluginFactoryOptions,
   IPluginNodeType,
 } from "@codegraphy-dev/plugin-api";
+import { analyzeDirectoryConfidence } from "./audit.js";
+import {
+  formatMappingConfidenceReport,
+  summarizeMappingConfidence,
+} from "./confidence.js";
+import { emptyConfidence } from "./confidence.js";
+import { parseLoadList } from "./load-list.js";
 import { parseModuleDef } from "./module-parser.js";
 import { parseMagikFile } from "./parser.js";
 import type {
@@ -19,28 +28,48 @@ import type {
   MagikPluginOptions,
   MagikSymbol,
 } from "./types.js";
+import {
+  directoryName,
+  joinPath,
+  MagikWorkspaceIndex,
+} from "./workspace-index.js";
 
 export type {
+  MagikConfidenceLevel,
+  MagikConfidenceMetrics,
+  MagikConfidenceThresholds,
   MagikDependency,
   MagikEdgeKind,
+  MagikMappingConfidence,
   MagikParseResult,
   MagikPluginOptions,
   MagikPragma,
+  MagikRecommendedStrategy,
   MagikSymbol,
   MagikSymbolKind,
+  MagikVisibility,
   Token,
   TokenType,
 } from "./types.js";
 export { parseMagikFile } from "./parser.js";
 export { parseModuleDef } from "./module-parser.js";
+export { parseLoadList } from "./load-list.js";
 export { tokenizeMagik } from "./tokenizer.js";
+export {
+  estimateMagikMappingConfidence,
+  formatMappingConfidenceReport,
+  summarizeMappingConfidence,
+} from "./confidence.js";
+export { analyzeDirectoryConfidence } from "./audit.js";
+export type { MagikDirectoryConfidenceReport } from "./audit.js";
 
 export const MAGIK_PLUGIN_ID = "codegraphy.magik";
-export const MAGIK_PLUGIN_VERSION = "1.0.0";
+export const MAGIK_PLUGIN_VERSION = "1.1.0";
 export const MAGIK_API_VERSION = "^4.0.0";
 
-const DEFAULT_EXTENSIONS = [".magik", ".def"];
+const DEFAULT_EXTENSIONS = [".magik", ".def", ".txt"];
 const MODULE_FILE_NAMES = new Set(["module.def", "product.def"]);
+const DOC_COMMENT_LIMIT = 2000;
 
 const NODE_TYPES: IPluginNodeType[] = [
   {
@@ -102,6 +131,14 @@ const EDGE_TYPES: IPluginEdgeType[] = [
       description: "Connects a Smallworld module to modules listed in requires.",
     },
   },
+  {
+    id: "magik:loads_file",
+    label: "Loads Magik File",
+    defaultVisible: true,
+    description: {
+      description: "Connects a Smallworld module to a .magik file listed in load_list.txt.",
+    },
+  },
 ];
 
 function fileName(filePath: string): string {
@@ -120,17 +157,42 @@ function isModuleDefinitionFile(filePath: string): boolean {
   return MODULE_FILE_NAMES.has(fileName(filePath));
 }
 
+function isLoadListFile(filePath: string): boolean {
+  return fileName(filePath) === "load_list.txt";
+}
+
 function graphSymbolId(symbolId: string): string {
   return symbolId.startsWith("magik:") ? symbolId : `magik:${symbolId}`;
 }
 
-function toMetadata(symbol: MagikSymbol): GraphMetadata {
+function truncate(value: string, limit: number): string {
+  return value.length <= limit ? value : `${value.slice(0, limit - 1)}…`;
+}
+
+function toMetadata(
+  symbol: MagikSymbol,
+  result: MagikParseResult,
+  moduleName?: string,
+): GraphMetadata {
   const metadata: GraphMetadata = {
     language: "magik",
     source: MAGIK_PLUGIN_ID,
     pluginKind: symbol.kind,
     packageName: symbol.packageName,
+    qualifiedName: symbol.qualifiedName ?? symbol.id,
+    visibility: symbol.visibility ?? (symbol.isPrivate ? "private" : "public"),
+    startLine: symbol.startLine,
+    endLine: symbol.endLine,
+    confidenceScore: result.confidence.score,
+    confidenceLevel: result.confidence.level,
+    recommendedStrategy: result.confidence.recommendedStrategy,
   };
+  if (symbol.containerId) {
+    metadata.containerId = graphSymbolId(symbol.containerId);
+  }
+  if (symbol.docComment) {
+    metadata.docComment = truncate(symbol.docComment, DOC_COMMENT_LIMIT);
+  }
   if (symbol.isPrivate) {
     metadata.isPrivate = true;
   }
@@ -149,6 +211,9 @@ function toMetadata(symbol: MagikSymbol): GraphMetadata {
   if (symbol.pragma?.usage && symbol.pragma.usage.length > 0) {
     metadata.usage = symbol.pragma.usage.join(",");
   }
+  if (moduleName) {
+    metadata.moduleName = moduleName;
+  }
   return metadata;
 }
 
@@ -162,38 +227,99 @@ function mapRelationKind(kind: MagikDependency["kind"]): IAnalysisRelation["kind
       return "magik:defines_method";
     case "requires_module":
       return "magik:requires_module";
+    case "loads_file":
+      return "magik:loads_file";
   }
 }
 
-function mapParseResult(result: MagikParseResult): IFileAnalysisResult {
+function mapParseResult(
+  result: MagikParseResult,
+  index: MagikWorkspaceIndex,
+  workspaceRoot?: string,
+): IFileAnalysisResult {
   const defined = new Set(result.symbols.map((symbol) => symbol.id));
+  const moduleName =
+    index.moduleForFile(result.filePath) ??
+    (isModuleDefinitionFile(result.filePath) || isLoadListFile(result.filePath)
+      ? directoryName(result.filePath)
+      : undefined);
+
   const symbols: IAnalysisSymbol[] = result.symbols.map((symbol) => ({
     id: graphSymbolId(symbol.id),
     name: symbol.name,
     kind: symbol.kind,
     filePath: result.filePath,
+    signature: symbol.signature,
     range: {
-      startLine: symbol.line,
-      endLine: symbol.line,
+      startLine: symbol.startLine,
+      endLine: symbol.endLine,
+      ...(symbol.startColumn !== undefined ? { startColumn: symbol.startColumn } : {}),
+      ...(symbol.endColumn !== undefined ? { endColumn: symbol.endColumn } : {}),
     },
-    metadata: toMetadata(symbol),
+    metadata: toMetadata(symbol, result, moduleName),
   }));
 
   const relations: IAnalysisRelation[] = result.dependencies.map((edge) => {
+    const targetFile =
+      edge.kind === "loads_file"
+        ? workspaceRoot
+          ? joinPath(directoryName(result.filePath) ? result.filePath.replace(/[/\\][^/\\]+$/, "") : result.filePath, edge.targetId)
+          : edge.targetId
+        : defined.has(edge.targetId)
+          ? result.filePath
+          : index.fileForSymbol(edge.targetId) ?? null;
+
     const relation: IAnalysisRelation = {
       kind: mapRelationKind(edge.kind),
+      pluginId: MAGIK_PLUGIN_ID,
       sourceId: edge.kind,
       fromFilePath: result.filePath,
       fromSymbolId: graphSymbolId(edge.sourceId),
-      toSymbolId: graphSymbolId(edge.targetId),
       specifier: edge.targetId,
-      toFilePath: defined.has(edge.targetId) ? result.filePath : null,
+      toFilePath: targetFile,
+      metadata: {
+        line: edge.line,
+        ...(edge.variant ? { variant: edge.variant } : {}),
+      },
     };
+
+    if (edge.kind === "loads_file") {
+      relation.toNodeId = typeof targetFile === "string" ? targetFile : edge.targetId;
+      relation.resolvedPath = typeof targetFile === "string" ? targetFile : null;
+    } else {
+      relation.toSymbolId = graphSymbolId(edge.targetId);
+    }
+    if (edge.variant) {
+      relation.variant = edge.variant;
+    }
     return relation;
   });
 
+  const fileNode: IAnalysisNode = {
+    id: result.filePath,
+    nodeType: "file",
+    label: fileName(result.filePath),
+    filePath: result.filePath,
+    metadata: {
+      language: "magik",
+      source: MAGIK_PLUGIN_ID,
+      packageName: result.packageName,
+      confidenceScore: result.confidence.score,
+      confidenceRatio: result.confidence.ratio,
+      confidenceLevel: result.confidence.level,
+      recommendedStrategy: result.confidence.recommendedStrategy,
+      confidenceReasons: result.confidence.reasons.join(" | "),
+      dynamicDispatchCount: result.confidence.metrics.dynamicDispatchCount,
+      unresolvedReceivers: result.confidence.metrics.unresolvedReceivers,
+      unclosedBlocks: result.confidence.metrics.unclosedBlocks,
+      pragmaCoverage: result.confidence.metrics.pragmaCoverage,
+      ...(moduleName ? { moduleName } : {}),
+    },
+  };
+
   return {
     filePath: result.filePath,
+    nodes: [fileNode],
     symbols,
     relations,
   };
@@ -216,7 +342,9 @@ function readMagikOptions(
   return {
     defaultPackage: nested.defaultPackage ?? direct.defaultPackage,
     includeModuleDef: nested.includeModuleDef ?? direct.includeModuleDef,
+    includeLoadList: nested.includeLoadList ?? direct.includeLoadList,
     extensions: nested.extensions ?? direct.extensions,
+    confidenceThresholds: nested.confidenceThresholds ?? direct.confidenceThresholds,
   };
 }
 
@@ -239,11 +367,49 @@ export function analyzeMagikPath(
         packageName: "module",
         symbols: [],
         dependencies: [],
+        confidence: emptyConfidence(options.confidenceThresholds),
       };
     }
-    return parseModuleDef(filePath, content);
+    return parseModuleDef(filePath, content, options);
+  }
+  if (isLoadListFile(filePath)) {
+    if (options.includeLoadList === false) {
+      return {
+        filePath,
+        packageName: "module",
+        symbols: [],
+        dependencies: [],
+        confidence: emptyConfidence(options.confidenceThresholds),
+      };
+    }
+    return parseLoadList(filePath, content, options);
   }
   return parseMagikFile(filePath, content, options);
+}
+
+function indexDefinitions(index: MagikWorkspaceIndex, result: MagikParseResult): void {
+  for (const symbol of result.symbols) {
+    index.rememberSymbol(symbol.id, result.filePath);
+  }
+}
+
+function indexLoadList(
+  index: MagikWorkspaceIndex,
+  filePath: string,
+  content: string,
+  workspaceRoot: string,
+): void {
+  const moduleName = directoryName(filePath);
+  const moduleDir = filePath.replace(/[/\\][^/\\]+$/, "");
+  for (const rawLine of content.split(/\r?\n/)) {
+    const hash = rawLine.indexOf("#");
+    const text = (hash === -1 ? rawLine : rawLine.slice(0, hash)).trim();
+    if (!text) {
+      continue;
+    }
+    index.rememberFileModule(joinPath(moduleDir, text), moduleName);
+    index.rememberFileModule(joinPath(workspaceRoot, text), moduleName);
+  }
 }
 
 /**
@@ -257,6 +423,8 @@ export function createMagikPlugin(
 ): IPlugin {
   const options = readMagikOptions(init);
   const supportedExtensions = resolveExtensions(options);
+  const index = new MagikWorkspaceIndex();
+  const confidenceByFile = new Map<string, MagikParseResult>();
 
   const plugin: IPlugin = {
     id: MAGIK_PLUGIN_ID,
@@ -271,7 +439,9 @@ export function createMagikPlugin(
       settings: {
         defaultPackage: "reanalyze-plugin-files",
         includeModuleDef: "reanalyze-plugin-files",
+        includeLoadList: "reanalyze-plugin-files",
         extensions: "requires-full-index",
+        confidenceThresholds: "projection-only",
       },
     },
     sources: [
@@ -288,12 +458,17 @@ export function createMagikPlugin(
       {
         id: "calls",
         name: "Method calls",
-        description: "_self, _super, and qualified Magik method calls",
+        description: "_self, _super, qualified, and literal perform() calls",
       },
       {
         id: "requires_module",
         name: "Module requires",
         description: "module.def and product.def dependency sections",
+      },
+      {
+        id: "loads_file",
+        name: "Load list",
+        description: "Magik files listed in module load_list.txt",
       },
     ],
     contributeNodeTypes() {
@@ -305,6 +480,7 @@ export function createMagikPlugin(
     contributeGraphScopeCapabilities() {
       return {
         nodeTypes: [
+          "file",
           "symbol",
           "variable",
           "magik:exemplar",
@@ -316,15 +492,61 @@ export function createMagikPlugin(
           "inherit",
           "call",
           "contains",
+          "load",
           "magik:defines_method",
           "magik:requires_module",
+          "magik:loads_file",
         ],
       };
+    },
+    async initialize(): Promise<void> {
+      index.clear();
+      confidenceByFile.clear();
+    },
+    async onPreAnalyze(
+      files: IAnalysisFile[],
+      workspaceRoot: string,
+    ): Promise<void> {
+      index.clear();
+      confidenceByFile.clear();
+      for (const file of files) {
+        const path = file.absolutePath;
+        if (isLoadListFile(path) && options.includeLoadList !== false) {
+          indexLoadList(index, path, file.content, workspaceRoot);
+          continue;
+        }
+        if (
+          path.toLowerCase().endsWith(".magik") ||
+          isModuleDefinitionFile(path)
+        ) {
+          indexDefinitions(index, analyzeMagikPath(path, file.content, options));
+        }
+      }
+    },
+    async onFilesChanged(
+      files: IAnalysisFile[],
+      workspaceRoot: string,
+    ): Promise<readonly string[] | void> {
+      const reanalyze: string[] = [];
+      for (const file of files) {
+        if (isLoadListFile(file.absolutePath) && options.includeLoadList !== false) {
+          indexLoadList(index, file.absolutePath, file.content, workspaceRoot);
+          reanalyze.push(file.relativePath);
+          continue;
+        }
+        if (
+          file.absolutePath.toLowerCase().endsWith(".magik") ||
+          isModuleDefinitionFile(file.absolutePath)
+        ) {
+          indexDefinitions(index, analyzeMagikPath(file.absolutePath, file.content, options));
+        }
+      }
+      return reanalyze;
     },
     async analyzeFile(
       filePath: string,
       content: string,
-      _workspaceRoot: string,
+      workspaceRoot: string,
       _context?: IPluginAnalysisContext,
     ): Promise<IFileAnalysisResult> {
       const extension = extensionOf(filePath);
@@ -334,7 +556,24 @@ export function createMagikPlugin(
       if (extension === ".def" && !isModuleDefinitionFile(filePath)) {
         return { filePath, symbols: [], relations: [] };
       }
-      return mapParseResult(analyzeMagikPath(filePath, content, options));
+      if (extension === ".txt" && !isLoadListFile(filePath)) {
+        return { filePath, symbols: [], relations: [] };
+      }
+      const parsed = analyzeMagikPath(filePath, content, options);
+      indexDefinitions(index, parsed);
+      confidenceByFile.set(filePath, parsed);
+      return mapParseResult(parsed, index, workspaceRoot);
+    },
+    onPostAnalyze(): void {
+      const results = [...confidenceByFile.values()];
+      if (results.length === 0) {
+        return;
+      }
+      summarizeMappingConfidence(results, options.confidenceThresholds);
+    },
+    onUnload(): void {
+      index.clear();
+      confidenceByFile.clear();
     },
   };
 

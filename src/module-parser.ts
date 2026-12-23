@@ -1,4 +1,10 @@
-import type { MagikDependency, MagikParseResult, MagikSymbol } from "./types.js";
+import { estimateMagikMappingConfidence } from "./confidence.js";
+import type {
+  MagikDependency,
+  MagikParseResult,
+  MagikPluginOptions,
+  MagikSymbol,
+} from "./types.js";
 
 const SECTION_HEADERS = new Set([
   "requires",
@@ -36,7 +42,11 @@ function moduleId(name: string): string {
  * The first non-comment line is `<name> <version>`. Subsequent section
  * headers (`requires`, `modules`, `description`, ...) delimit lists.
  */
-export function parseModuleDef(filePath: string, content: string): MagikParseResult {
+export function parseModuleDef(
+  filePath: string,
+  content: string,
+  options: MagikPluginOptions = {},
+): MagikParseResult {
   const symbols: MagikSymbol[] = [];
   const dependencies: MagikDependency[] = [];
   const seen = new Set<string>();
@@ -44,13 +54,19 @@ export function parseModuleDef(filePath: string, content: string): MagikParseRes
   const lines = content.split(/\r?\n/);
   let moduleName: string | undefined;
   let section: string | undefined;
+  let startLine = 1;
+  let endLine = 1;
+  let description: string | undefined;
+  let attemptedRequires = 0;
 
   for (let index = 0; index < lines.length; index += 1) {
     const lineNumber = index + 1;
-    const text = stripComment(lines[index] ?? "");
+    const raw = lines[index] ?? "";
+    const text = stripComment(raw);
     if (!text) {
       continue;
     }
+    endLine = lineNumber;
 
     const lower = text.toLowerCase();
     if (SECTION_HEADERS.has(lower)) {
@@ -64,21 +80,19 @@ export function parseModuleDef(filePath: string, content: string): MagikParseRes
         continue;
       }
       moduleName = name;
-      const symbol: MagikSymbol = {
-        id: moduleId(moduleName),
-        name: moduleName,
-        packageName: "module",
-        kind: "module",
-        line: lineNumber,
-      };
-      symbols.push(symbol);
+      startLine = lineNumber;
       continue;
+    }
+
+    if (section === "description" && !description) {
+      description = text;
     }
 
     if (!section || !REQUIRE_SECTIONS.has(section)) {
       continue;
     }
 
+    attemptedRequires += 1;
     const dependencyName = text.split(/\s+/)[0];
     if (!dependencyName || SECTION_HEADERS.has(dependencyName.toLowerCase())) {
       continue;
@@ -91,19 +105,51 @@ export function parseModuleDef(filePath: string, content: string): MagikParseRes
       continue;
     }
     seen.add(key);
-    const edge: MagikDependency = {
+    dependencies.push({
       sourceId,
       targetId,
       kind: "requires_module",
       line: lineNumber,
-    };
-    dependencies.push(edge);
+    });
   }
+
+  if (moduleName) {
+    const symbol: MagikSymbol = {
+      id: moduleId(moduleName),
+      name: moduleName,
+      packageName: "module",
+      kind: "module",
+      line: startLine,
+      startLine,
+      endLine,
+      qualifiedName: moduleId(moduleName),
+      signature: `${moduleName} module`,
+      visibility: "public",
+    };
+    if (description) {
+      symbol.docComment = description;
+    }
+    symbols.push(symbol);
+  }
+
+  const mapped = symbols.length + dependencies.length;
+  const total = (moduleName ? 1 : 0) + attemptedRequires;
 
   return {
     filePath,
     packageName: "module",
     symbols,
     dependencies,
+    confidence: estimateMagikMappingConfidence(
+      {
+        totalDefinitions: total,
+        mappedDefinitions: mapped,
+        dynamicDispatchCount: 0,
+        unresolvedReceivers: 0,
+        unclosedBlocks: moduleName ? 0 : 1,
+        pragmaCoverage: 1,
+      },
+      options.confidenceThresholds,
+    ),
   };
 }

@@ -1,7 +1,7 @@
 {
   "name": "codegraphy-plugin-magik",
-  "version": "1.0.0",
-  "description": "GE Smallworld Magik static analysis plugin for CodeGraphy (.magik, module.def, and product.def)",
+  "version": "1.1.0",
+  "description": "GE Smallworld Magik static analysis plugin for CodeGraphy (.magik, module.def, product.def, and load_list.txt)",
   "license": "MIT",
   "author": "Wesley Silva de Oliveira",
   "type": "module",
@@ -13,8 +13,12 @@
       "default": "./dist/index.js"
     }
   },
+  "bin": {
+    "codegraphy-plugin-magik-audit": "./dist/cli.js"
+  },
   "files": [
     "dist",
+    "prompts",
     "README.md",
     "LICENSE"
   ],
@@ -30,7 +34,8 @@
     "static-analysis"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node -e \"const fs=require('node:fs'); const p='dist/cli.js'; const s=fs.readFileSync(p,'utf8'); if(!s.startsWith('#!')) fs.writeFileSync(p, '#!/usr/bin/env node\\n'+s);\"",
+    "audit": "node dist/cli.js",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
@@ -56,9 +61,11 @@
           "defaultOptions": {
             "defaultPackage": "user",
             "includeModuleDef": true,
+            "includeLoadList": true,
             "extensions": [
               ".magik",
-              ".def"
+              ".def",
+              ".txt"
             ]
           },
           "updateImpact": {
@@ -67,7 +74,8 @@
           },
           "supportedExtensions": [
             ".magik",
-            ".def"
+            ".def",
+            ".txt"
           ],
           "defaultFilters": [
             "**/images/**",

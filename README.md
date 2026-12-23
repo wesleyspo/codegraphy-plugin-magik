@@ -1,12 +1,12 @@
 # codegraphy-plugin-magik
 
-Static analysis plugin that teaches [CodeGraphy](https://codegraphy.dev) how to read **GE Smallworld Magik** workspaces. It parses `.magik` sources plus Smallworld `module.def` / `product.def` files and contributes exemplars, mixins, methods, shared state, globals, inheritance, calls, and module dependencies to the CodeGraphy relationship graph.
+Static analysis plugin that teaches [CodeGraphy](https://codegraphy.dev) how to read **GE Smallworld Magik** workspaces. It parses `.magik` sources plus Smallworld `module.def`, `product.def`, and `load_list.txt` files and contributes exemplars, mixins, methods, shared state, globals, inheritance, calls, and module dependencies to the CodeGraphy relationship graph.
 
 The analysis engine is a dependency-free TypeScript tokenizer and structural parser. Only `src/index.ts` talks to [`@codegraphy-dev/plugin-api`](https://www.npmjs.com/package/@codegraphy-dev/plugin-api).
 
 ## Why this plugin exists
 
-Smallworld repositories are large, method-heavy, and full of legacy syntax (`_package`, `_pragma`, `<<`, `?` / `!` method names, `_super`, mixins). Feeding those files to an agent as raw text burns tokens and hides the call graph. This plugin extracts the symbols and edges CodeGraphy can query, so agents can jump to the right method or module without scanning entire source trees.
+Smallworld repositories are large, method-heavy, and full of legacy syntax (`_package`, `_pragma`, `<<`, `?` / `!` method names, `_super`, mixins). Feeding those files to an agent as raw text burns tokens and hides the call graph. This plugin extracts the symbols, ranges, documentation comments, and edges CodeGraphy can query, so agents can open an exact method slice without loading a huge `.magik` file.
 
 ## Requirements
 
@@ -15,6 +15,8 @@ Smallworld repositories are large, method-heavy, and full of legacy syntax (`_pa
 - `@codegraphy-dev/plugin-api@8.0.0` (type-only package used at build time)
 
 `@codegraphy-dev/plugin-api` exists on npm under that exact name. The published versions start at `3.0.0`; there is no `0.1.0` release. This plugin is aligned to **8.0.0**, whose runtime contract is **Core Plugin API v4** (`IPlugin` / `IPluginFactory`, `analyzeFile` → `IFileAnalysisResult`).
+
+The installed 8.0.0 symbol contract exposes `id`, `name`, `kind`, `filePath`, `signature`, `range`, and scalar `metadata`. Fields such as `docComment`, `visibility`, `qualifiedName`, and `containerId` are stored in `metadata` because they are not first-class `IAnalysisSymbol` properties.
 
 ## Installation
 
@@ -39,8 +41,6 @@ codegraphy -C /path/to/smallworld-workspace index
 
 Current CodeGraphy does **not** load a `codegraphy.config.ts` file. Plugin identity lives in `package.json#codegraphy.plugins`. Workspace activation and options live in `.codegraphy/settings.json`.
 
-Equivalent setup for a Smallworld workspace:
-
 ```json
 {
   "plugins": [
@@ -50,37 +50,23 @@ Equivalent setup for a Smallworld workspace:
       "options": {
         "defaultPackage": "user",
         "includeModuleDef": true,
-        "extensions": [".magik", ".def"]
+        "includeLoadList": true,
+        "extensions": [".magik", ".def", ".txt"],
+        "confidenceThresholds": { "high": 80, "medium": 55 }
       }
     }
   ]
 }
 ```
 
-If you keep a TypeScript helper next to the workspace, the same options look like this:
-
-```ts
-// codegraphy.config.ts — documentation helper; CodeGraphy reads .codegraphy/settings.json
-export default {
-  plugins: [
-    {
-      id: "codegraphy.magik",
-      activation: "enabled",
-      options: {
-        defaultPackage: "user",
-        includeModuleDef: true,
-        extensions: [".magik", ".def"],
-      },
-    },
-  ],
-};
-```
-
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `defaultPackage` | `"user"` | Package used until a `_package` statement is seen |
 | `includeModuleDef` | `true` | Parse `module.def` and `product.def` |
-| `extensions` | `[".magik", ".def"]` | Files claimed by the plugin. `.def` is processed only when the basename is `module.def` or `product.def` |
+| `includeLoadList` | `true` | Parse `load_list.txt` files |
+| `extensions` | `[".magik", ".def", ".txt"]` | Files claimed by the plugin. `.def` is processed only for `module.def` / `product.def`. `.txt` is processed only for `load_list.txt` |
+| `confidenceThresholds.high` | `80` | Minimum score for `high` / `use-graph` |
+| `confidenceThresholds.medium` | `55` | Minimum score for `medium` / `verify-flagged-in-source` |
 
 ## What gets indexed
 
@@ -91,13 +77,15 @@ export default {
 | `module.def` / `product.def` first line | `module` | `module:rede_eletrica` |
 | `def_slotted_exemplar` / `def_indexed_exemplar` | `exemplar` | `user:poste_eletrico` |
 | `def_mixin` | `mixin` | `user:meu_mixin` |
-| `_method exemplar.name` including `?`, `!`, `<<`, `[]` | `method` | `user:poste_eletrico.ativo?` |
+| `_method exemplar.name` including `?`, `!`, `<<`, `^<<`, `[]` | `method` | `user:poste_eletrico.ativo?` |
 | `define_shared_constant` | `shared_constant` | `user:poste_eletrico.tensao_padrao` |
 | `define_shared_variable` | `shared_variable` | `user:poste_eletrico.cache` |
 | `define_property` | `property` | `user:poste_eletrico.tensao` |
+| `define_slot_access` | `slot_access` | `user:poste_eletrico.id` |
 | `_global name` | `global` | `user:electric_network` |
+| `load_list.txt` | `load_list` | `load_list:rede_eletrica` |
 
-CodeGraphy symbol ids are prefixed with `magik:` (`magik:user:poste_eletrico`). `_pragma(classify_level=..., topic={...}, usage={...})` is stored on the next exemplar, mixin, or method. `_private`, `_iter`, and `_abstract` are recorded on methods.
+Each symbol carries `startLine` / `endLine`, an optional `signature`, and Magik `##` documentation comments. CodeGraphy symbol ids are prefixed with `magik:`. `_pragma(...)` is stored on the next exemplar, mixin, or method. `_private`, `_iter`, and `_abstract` are recorded on methods.
 
 ### Edges
 
@@ -105,14 +93,63 @@ CodeGraphy symbol ids are prefixed with `magik:` (`magik:user:poste_eletrico`). 
 | --- | --- | --- |
 | `inherits` | `inherit` | Exemplar or mixin parent / mixin list |
 | `defines_method` | `magik:defines_method` | Exemplar or mixin owns a method |
-| `calls` | `call` | `_self`, `_clone`, `_super`, `_super(parent)`, or `exemplar.method()` / `pkg:exemplar.method()` |
+| `calls` | `call` | `_self`, `_clone`, `_super`, qualified calls, and literal `perform(:name)` dispatch |
 | `requires_module` | `magik:requires_module` | `requires` / `modules` entries in `module.def` or `product.def` |
+| `loads_file` | `magik:loads_file` | `.magik` files listed in `load_list.txt` |
 
-Comments (`#`, `##`), strings, and character literals are stripped before parsing, so commented-out calls do not become edges. Duplicate `source|kind|target` edges in the same file are removed.
+`#` comments, strings, and character literals are stripped before parsing. `##` comments are kept as documentation. Duplicate edges in the same file are removed.
+
+## Mapping confidence
+
+Every parse result includes `confidence`:
+
+```ts
+{
+  score: 86,            // 0-100
+  ratio: 0.86,          // 0.0-1.0
+  level: "high",        // high | medium | low
+  recommendedStrategy: "use-graph",
+  metrics: {
+    totalDefinitions,
+    mappedDefinitions,
+    dynamicDispatchCount,
+    unresolvedReceivers,
+    unclosedBlocks,
+    pragmaCoverage
+  },
+  reasons: ["..."]
+}
+```
+
+The CodeGraphy adapter copies the file-level estimate onto the file node metadata (`confidenceScore`, `confidenceLevel`, `recommendedStrategy`, `confidenceReasons`) so agents can decide whether to trust the graph.
+
+After indexing, run:
+
+```bash
+npx codegraphy-plugin-magik-audit /path/to/smallworld-workspace
+```
+
+Or call the exported helpers:
+
+```ts
+import {
+  analyzeDirectoryConfidence,
+  summarizeMappingConfidence,
+} from "codegraphy-plugin-magik";
+
+const report = await analyzeDirectoryConfidence("/path/to/workspace");
+console.log(report.text);
+```
+
+## AI agent fallback
+
+See [`prompts/ai-codegraphy-guide.md`](prompts/ai-codegraphy-guide.md) for a copy-pasteable Cursor / Claude / `AGENTS.md` rule set.
+
+- **high** / `use-graph`: trust the graph and open only `startLine..endLine`
+- **medium** / `verify-flagged-in-source`: verify flagged methods and `perform()` sites in the original `.magik` file
+- **low** / `read-source-directly`: read the original source instead of relying on the graph
 
 ## Usage examples
-
-Parse Magik without CodeGraphy:
 
 ```ts
 import { parseMagikFile, parseModuleDef } from "codegraphy-plugin-magik";
@@ -121,27 +158,13 @@ const magik = parseMagikFile("poste_eletrico.magik", source, {
   defaultPackage: "user",
 });
 
-const moduleDef = parseModuleDef("module.def", moduleSource);
+console.log(magik.confidence.level, magik.symbols[0]?.startLine, magik.symbols[0]?.endLine);
 ```
-
-Create the CodeGraphy plugin object:
-
-```ts
-import createMagikPlugin, { createMagikPlugin as create } from "codegraphy-plugin-magik";
-
-const plugin = create({ defaultPackage: "sw" });
-const result = await plugin.analyzeFile!(
-  "/repo/source/poste_eletrico.magik",
-  source,
-  "/repo",
-);
-```
-
-Typical Magik that this plugin understands:
 
 ```magik
 _package user
 $
+## Electric pole exemplar.
 _pragma(classify_level=basic, topic={rede})
 def_slotted_exemplar(:poste_eletrico,
     {
@@ -149,16 +172,10 @@ def_slotted_exemplar(:poste_eletrico,
     },
     {:rwo_record, :meu_mixin})
 $
+## True when the pole is active.
 _private _method poste_eletrico.ativo?
     _return _self.id _isnt _unset
 _endmethod
-$
-_iter _method poste_eletrico.conexoes()
-    _super.init()
-    _self.atualizar!()
-_endmethod
-$
-poste_eletrico.define_shared_constant(:tensao_padrao, 13800, :public)
 $
 ```
 
@@ -171,7 +188,7 @@ npm test
 npm run build
 ```
 
-`npm run build` emits `dist/index.js` and `dist/index.d.ts`.
+`npm run build` emits `dist/index.js`, `dist/index.d.ts`, and the audit CLI at `dist/cli.js`.
 
 `@codegraphy-dev/plugin-api@8.0.0` publishes TypeScript sources with extensionless relative imports. Those files do not typecheck under `moduleResolution: NodeNext`, so this repository keeps a declaration shim in `plugin-api.d.ts` that restates the installed 8.0.0 public contracts. Runtime code still imports the official package name.
 

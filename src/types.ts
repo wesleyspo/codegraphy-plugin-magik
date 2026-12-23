@@ -11,13 +11,18 @@ export type MagikSymbolKind =
   | "shared_constant"
   | "shared_variable"
   | "property"
-  | "global";
+  | "slot_access"
+  | "global"
+  | "load_list";
 
 export type MagikEdgeKind =
   | "inherits"
   | "defines_method"
   | "calls"
-  | "requires_module";
+  | "requires_module"
+  | "loads_file";
+
+export type MagikVisibility = "public" | "private";
 
 export interface MagikPragma {
   classifyLevel?: string;
@@ -30,7 +35,17 @@ export interface MagikSymbol {
   name: string;
   packageName: string;
   kind: MagikSymbolKind;
+  /** Start line. Kept as `line` for compatibility with the first plugin release. */
   line: number;
+  startLine: number;
+  endLine: number;
+  startColumn?: number;
+  endColumn?: number;
+  signature?: string;
+  docComment?: string;
+  visibility?: MagikVisibility;
+  qualifiedName?: string;
+  containerId?: string;
   isPrivate?: boolean;
   isIter?: boolean;
   isAbstract?: boolean;
@@ -42,6 +57,37 @@ export interface MagikDependency {
   targetId: string;
   kind: MagikEdgeKind;
   line: number;
+  variant?: string;
+}
+
+export type MagikConfidenceLevel = "high" | "medium" | "low";
+
+export type MagikRecommendedStrategy =
+  | "use-graph"
+  | "verify-flagged-in-source"
+  | "read-source-directly";
+
+export interface MagikConfidenceThresholds {
+  high?: number;
+  medium?: number;
+}
+
+export interface MagikConfidenceMetrics {
+  totalDefinitions: number;
+  mappedDefinitions: number;
+  dynamicDispatchCount: number;
+  unresolvedReceivers: number;
+  unclosedBlocks: number;
+  pragmaCoverage: number;
+}
+
+export interface MagikMappingConfidence {
+  score: number;
+  ratio: number;
+  level: MagikConfidenceLevel;
+  recommendedStrategy: MagikRecommendedStrategy;
+  metrics: MagikConfidenceMetrics;
+  reasons: string[];
 }
 
 export interface MagikParseResult {
@@ -49,18 +95,22 @@ export interface MagikParseResult {
   packageName: string;
   symbols: MagikSymbol[];
   dependencies: MagikDependency[];
+  confidence: MagikMappingConfidence;
 }
 
 export interface MagikPluginOptions {
   defaultPackage?: string;
   includeModuleDef?: boolean;
+  includeLoadList?: boolean;
   extensions?: string[];
+  confidenceThresholds?: MagikConfidenceThresholds;
 }
 
 export type TokenType =
   | "keyword"
   | "symbol"
   | "identifier"
+  | "doccomment"
   | "dot"
   | "colon"
   | "lparen"
@@ -78,4 +128,5 @@ export interface Token {
   value: string;
   lower: string;
   line: number;
+  column: number;
 }

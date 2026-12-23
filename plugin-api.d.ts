@@ -129,6 +129,12 @@ declare module "@codegraphy-dev/plugin-api" {
     saveData<T>(data: T, options?: IPluginDataSaveOptions): Promise<void>;
   }
 
+  export interface IAnalysisFile {
+    absolutePath: string;
+    relativePath: string;
+    content: string;
+  }
+
   export interface IPluginAnalysisFileSystem {
     exists(filePath: string): Promise<boolean>;
     isDirectory(filePath: string): Promise<boolean>;
@@ -207,12 +213,12 @@ declare module "@codegraphy-dev/plugin-api" {
     ): Promise<void>;
     onWorkspaceReady?(graph: IGraphData): void;
     onPreAnalyze?(
-      files: Array<{ absolutePath: string; relativePath: string; content: string }>,
+      files: IAnalysisFile[],
       workspaceRoot: string,
       context?: IPluginAnalysisContext,
     ): Promise<void>;
     onFilesChanged?(
-      files: Array<{ absolutePath: string; relativePath: string; content: string }>,
+      files: IAnalysisFile[],
       workspaceRoot: string,
       context?: IPluginAnalysisContext,
     ): Promise<readonly string[] | void>;

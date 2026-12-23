@@ -1,3 +1,4 @@
+import { estimateMagikMappingConfidence } from "./confidence.js";
 import { tokenizeMagik } from "./tokenizer.js";
 import type {
   MagikDependency,
@@ -18,6 +19,7 @@ const SHARED_DEFINERS: Record<string, MagikSymbolKind> = {
   define_shared_constant: "shared_constant",
   define_shared_variable: "shared_variable",
   define_property: "property",
+  define_slot_access: "slot_access",
 };
 
 const METHOD_MODIFIERS = new Set(["_private", "_iter", "_abstract"]);
@@ -29,6 +31,34 @@ const LOCAL_DECLARATORS = new Set([
   "_import",
   "_optional",
   "_gather",
+]);
+
+const BLOCK_OPENERS = new Set([
+  "_block",
+  "_proc",
+  "_loop",
+  "_if",
+  "_protect",
+  "_handling",
+  "_catch",
+  "_try",
+]);
+
+const BLOCK_CLOSERS = new Set([
+  "_endblock",
+  "_endproc",
+  "_endloop",
+  "_endif",
+  "_endprotect",
+  "_endhandling",
+  "_endcatch",
+  "_endtry",
+]);
+
+const DYNAMIC_DISPATCH = new Set([
+  "perform",
+  "perform_private",
+  "perform_iter",
 ]);
 
 const CALL_SKIP_RECEIVERS = new Set([
@@ -43,16 +73,17 @@ interface QualifiedName {
   packageName?: string;
   name: string;
   line: number;
+  column: number;
+}
+
+interface OpenMethod {
+  symbol: MagikSymbol;
 }
 
 class TokenCursor {
   private index = 0;
 
   constructor(private readonly tokens: Token[]) {}
-
-  get length(): number {
-    return this.tokens.length;
-  }
 
   peek(offset = 0): Token | undefined {
     return this.tokens[this.index + offset];
@@ -123,33 +154,41 @@ function readQualifiedName(cursor: TokenCursor): QualifiedName | undefined {
         packageName: nameToken.value,
         name: second.value,
         line: nameToken.line,
+        column: nameToken.column,
       };
     }
-    return { name: nameToken.value, line: nameToken.line };
+    return {
+      name: nameToken.value,
+      line: nameToken.line,
+      column: nameToken.column,
+    };
   }
 
   return undefined;
 }
 
-function skipBalanced(cursor: TokenCursor, open: Token["type"], close: Token["type"]): void {
+function skipBalanced(cursor: TokenCursor, open: Token["type"], close: Token["type"]): Token | undefined {
   const start = cursor.peek();
   if (!start || start.type !== open) {
-    return;
+    return undefined;
   }
   cursor.next();
   let depth = 1;
+  let last: Token | undefined = start;
   while (!cursor.eof() && depth > 0) {
     const token = cursor.next()!;
+    last = token;
     if (token.type === open) {
       depth += 1;
     } else if (token.type === close) {
       depth -= 1;
     }
   }
+  return last;
 }
 
-function skipUntilMatchingParen(cursor: TokenCursor): void {
-  skipBalanced(cursor, "lparen", "rparen");
+function skipUntilMatchingParen(cursor: TokenCursor): Token | undefined {
+  return skipBalanced(cursor, "lparen", "rparen");
 }
 
 function collectBraceNames(cursor: TokenCursor): QualifiedName[] {
@@ -287,29 +326,30 @@ function readPragmaValues(cursor: TokenCursor): string[] {
   return values;
 }
 
-function collectParameterLocals(cursor: TokenCursor): Set<string> {
+function collectParameterSignature(cursor: TokenCursor): { locals: Set<string>; signature: string } {
   const locals = new Set<string>();
   if (cursor.peek()?.type !== "lparen") {
-    return locals;
+    return { locals, signature: "" };
   }
+  const parts: string[] = ["("];
   cursor.next();
   while (!cursor.eof() && cursor.peek()?.type !== "rparen") {
-    const token = cursor.peek();
-    if (!token) {
-      break;
-    }
+    const token = cursor.next()!;
     if (token.type === "identifier") {
       locals.add(token.lower);
     }
-    cursor.next();
+    if (token.type !== "doccomment") {
+      parts.push(token.value);
+    }
   }
   if (cursor.peek()?.type === "rparen") {
     cursor.next();
+    parts.push(")");
   }
-  return locals;
+  return { locals, signature: parts.join("") };
 }
 
-function readMethodName(cursor: TokenCursor): { name: string; line: number } | undefined {
+function readMethodName(cursor: TokenCursor): { name: string; line: number; column: number } | undefined {
   const token = cursor.peek();
   if (!token) {
     return undefined;
@@ -317,12 +357,13 @@ function readMethodName(cursor: TokenCursor): { name: string; line: number } | u
 
   if (token.type === "lbracket") {
     const line = token.line;
+    const column = token.column;
     skipBalanced(cursor, "lbracket", "rbracket");
     if (cursor.peek()?.type === "assign") {
-      cursor.next();
-      return { name: "[]<<", line };
+      const assign = cursor.next()!;
+      return { name: assign.value === "^<<" ? "[]^<<" : "[]<<", line, column };
     }
-    return { name: "[]", line };
+    return { name: "[]", line, column };
   }
 
   if (token.type !== "identifier" && token.type !== "symbol") {
@@ -332,14 +373,19 @@ function readMethodName(cursor: TokenCursor): { name: string; line: number } | u
   const nameToken = cursor.next()!;
   let name = nameToken.value;
   if (cursor.peek()?.type === "assign") {
-    cursor.next();
-    name = `${name}<<`;
+    const assign = cursor.next()!;
+    name = `${name}${assign.value === "^<<" ? "^<<" : "<<"}`;
   }
-  return { name, line: nameToken.line };
+  return { name, line: nameToken.line, column: nameToken.column };
+}
+
+function lastConsumedLine(cursor: TokenCursor, fallback: number): number {
+  const previous = cursor.peek(-1);
+  return previous?.line ?? fallback;
 }
 
 /**
- * Parse a Magik source file into symbols and structural dependencies.
+ * Parse a Magik source file into symbols, dependencies, and mapping confidence.
  */
 export function parseMagikFile(
   filePath: string,
@@ -351,17 +397,24 @@ export function parseMagikFile(
 
   let currentPackage = options.defaultPackage ?? "user";
   let pendingPragma: MagikPragma | undefined;
+  let pendingDocs: string[] = [];
   let currentScopeId: string | undefined;
   let currentExemplar: string | undefined;
   let currentExemplarPackage: string | undefined;
   let methodDepth = 0;
   let locals = new Set<string>();
+  let blockDepth = 0;
+  let attemptedDefinitions = 0;
+  let dynamicDispatchCount = 0;
+  let unresolvedReceivers = 0;
+  let unclosedBlocks = 0;
 
   const symbols: MagikSymbol[] = [];
   const dependencies: MagikDependency[] = [];
   const seenEdges = new Set<string>();
   const knownTypes = new Map<string, string>();
   const knownGlobals = new Set<string>();
+  const openMethods: OpenMethod[] = [];
 
   const emitSymbol = (symbol: MagikSymbol): void => {
     symbols.push(symbol);
@@ -374,7 +427,7 @@ export function parseMagikFile(
   };
 
   const emitEdge = (edge: MagikDependency): void => {
-    const key = `${edge.sourceId}|${edge.kind}|${edge.targetId}`;
+    const key = `${edge.sourceId}|${edge.kind}|${edge.targetId}|${edge.variant ?? ""}`;
     if (seenEdges.has(key)) {
       return;
     }
@@ -388,13 +441,54 @@ export function parseMagikFile(
     return pragma;
   };
 
+  const takeDocs = (): string | undefined => {
+    if (pendingDocs.length === 0) {
+      return undefined;
+    }
+    const text = pendingDocs.join("\n").trim();
+    pendingDocs = [];
+    return text.length > 0 ? text : undefined;
+  };
+
   const resolvePackage = (explicit: string | undefined, fallback: string): string =>
     explicit && explicit.length > 0 ? explicit : fallback;
+
+  const decorateSymbol = (
+    symbol: MagikSymbol,
+    extras: {
+      startColumn?: number;
+      signature?: string;
+      containerId?: string;
+    } = {},
+  ): MagikSymbol => {
+    symbol.qualifiedName = symbol.id;
+    symbol.visibility = symbol.isPrivate ? "private" : "public";
+    if (extras.startColumn !== undefined) {
+      symbol.startColumn = extras.startColumn;
+    }
+    if (extras.signature) {
+      symbol.signature = extras.signature;
+    }
+    if (extras.containerId) {
+      symbol.containerId = extras.containerId;
+    }
+    const docs = takeDocs();
+    if (docs) {
+      symbol.docComment = docs;
+    }
+    return symbol;
+  };
 
   while (!cursor.eof()) {
     const token = cursor.peek();
     if (!token) {
       break;
+    }
+
+    if (token.type === "doccomment") {
+      pendingDocs.push(token.value);
+      cursor.next();
+      continue;
     }
 
     if (token.type === "keyword" && token.lower === "_package") {
@@ -404,6 +498,7 @@ export function parseMagikFile(
         currentPackage = pkg.value;
         cursor.next();
       }
+      pendingDocs = [];
       continue;
     }
 
@@ -414,23 +509,29 @@ export function parseMagikFile(
     }
 
     if (token.type === "keyword" && token.lower === "_global") {
-      cursor.next();
+      attemptedDefinitions += 1;
+      const start = cursor.next()!;
       const nameToken = cursor.peek();
       if (nameToken && (nameToken.type === "identifier" || nameToken.type === "symbol")) {
         cursor.next();
-        emitSymbol({
-          id: symbolId(currentPackage, nameToken.value),
-          name: nameToken.value,
-          packageName: currentPackage,
-          kind: "global",
-          line: nameToken.line,
-        });
+        emitSymbol(
+          decorateSymbol({
+            id: symbolId(currentPackage, nameToken.value),
+            name: nameToken.value,
+            packageName: currentPackage,
+            kind: "global",
+            line: nameToken.line,
+            startLine: start.line,
+            endLine: nameToken.line,
+          }),
+        );
       }
       continue;
     }
 
     if (token.type === "keyword" && METHOD_MODIFIERS.has(token.lower)) {
       const modifiers = { isPrivate: false, isIter: false, isAbstract: false };
+      const startLine = token.line;
       while (cursor.peek()?.type === "keyword" && METHOD_MODIFIERS.has(cursor.peek()!.lower)) {
         const modifier = cursor.next()!;
         if (modifier.lower === "_private") {
@@ -442,21 +543,27 @@ export function parseMagikFile(
         }
       }
       if (cursor.peek()?.type === "keyword" && cursor.peek()?.lower === "_method") {
-        parseMethod(modifiers);
+        parseMethod(modifiers, startLine);
         continue;
       }
       continue;
     }
 
     if (token.type === "keyword" && token.lower === "_method") {
-      parseMethod({ isPrivate: false, isIter: false, isAbstract: false });
+      parseMethod({ isPrivate: false, isIter: false, isAbstract: false }, token.line);
       continue;
     }
 
     if (token.type === "keyword" && token.lower === "_endmethod") {
-      cursor.next();
+      const end = cursor.next()!;
       if (methodDepth > 0) {
         methodDepth -= 1;
+      } else {
+        unclosedBlocks += 1;
+      }
+      const open = openMethods.pop();
+      if (open) {
+        open.symbol.endLine = end.line;
       }
       if (methodDepth === 0) {
         currentScopeId = undefined;
@@ -464,6 +571,23 @@ export function parseMagikFile(
         currentExemplarPackage = undefined;
         locals = new Set();
       }
+      pendingDocs = [];
+      continue;
+    }
+
+    if (token.type === "keyword" && BLOCK_OPENERS.has(token.lower)) {
+      blockDepth += 1;
+      cursor.next();
+      continue;
+    }
+
+    if (token.type === "keyword" && BLOCK_CLOSERS.has(token.lower)) {
+      if (blockDepth > 0) {
+        blockDepth -= 1;
+      } else {
+        unclosedBlocks += 1;
+      }
+      cursor.next();
       continue;
     }
 
@@ -483,7 +607,7 @@ export function parseMagikFile(
     }
 
     if (token.type === "identifier" && EXEMPLAR_DEFINERS.has(token.lower)) {
-      parseExemplar(token.lower === "def_indexed_exemplar" ? "exemplar" : "exemplar");
+      parseExemplar();
       continue;
     }
 
@@ -515,17 +639,45 @@ export function parseMagikFile(
       }
     }
 
+    pendingDocs = [];
     cursor.next();
   }
+
+  if (methodDepth > 0) {
+    unclosedBlocks += methodDepth;
+    for (const open of openMethods) {
+      open.symbol.endLine = Math.max(open.symbol.endLine, lastConsumedLine(cursor, open.symbol.startLine));
+    }
+  }
+  if (blockDepth > 0) {
+    unclosedBlocks += blockDepth;
+  }
+
+  const mappedDefinitions = symbols.length;
+  const pragmaCount = symbols.filter((symbol) => symbol.pragma).length;
+  const confidence = estimateMagikMappingConfidence(
+    {
+      totalDefinitions: Math.max(attemptedDefinitions, mappedDefinitions),
+      mappedDefinitions,
+      dynamicDispatchCount,
+      unresolvedReceivers,
+      unclosedBlocks,
+      pragmaCoverage:
+        mappedDefinitions === 0 ? 1 : Number((pragmaCount / mappedDefinitions).toFixed(2)),
+    },
+    options.confidenceThresholds,
+  );
 
   return {
     filePath,
     packageName: currentPackage,
     symbols,
     dependencies,
+    confidence,
   };
 
-  function parseExemplar(kind: MagikSymbolKind): void {
+  function parseExemplar(): void {
+    attemptedDefinitions += 1;
     const definer = cursor.next()!;
     if (cursor.peek()?.type !== "lparen") {
       return;
@@ -539,14 +691,23 @@ export function parseMagikFile(
 
     const packageName = resolvePackage(name.packageName, currentPackage);
     const pragma = takePragma();
-    emitSymbol({
-      id: symbolId(packageName, name.name),
-      name: name.name,
-      packageName,
-      kind,
-      line: name.line,
-      ...(pragma ? { pragma } : {}),
-    });
+    const symbol = decorateSymbol(
+      {
+        id: symbolId(packageName, name.name),
+        name: name.name,
+        packageName,
+        kind: "exemplar",
+        line: name.line,
+        startLine: definer.line,
+        endLine: name.line,
+        ...(pragma ? { pragma } : {}),
+      },
+      {
+        startColumn: definer.column,
+        signature: `${definer.value}(:${name.name})`,
+      },
+    );
+    emitSymbol(symbol);
 
     if (cursor.peek()?.type === "comma") {
       cursor.next();
@@ -578,11 +739,13 @@ export function parseMagikFile(
       }
     }
 
-    skipUntilCurrentCall(definer.line);
+    skipUntilCurrentCall();
+    symbol.endLine = lastConsumedLine(cursor, symbol.startLine);
   }
 
   function parseMixin(): void {
-    cursor.next();
+    attemptedDefinitions += 1;
+    const definer = cursor.next()!;
     if (cursor.peek()?.type !== "lparen") {
       return;
     }
@@ -595,14 +758,23 @@ export function parseMagikFile(
 
     const packageName = resolvePackage(name.packageName, currentPackage);
     const pragma = takePragma();
-    emitSymbol({
-      id: symbolId(packageName, name.name),
-      name: name.name,
-      packageName,
-      kind: "mixin",
-      line: name.line,
-      ...(pragma ? { pragma } : {}),
-    });
+    const symbol = decorateSymbol(
+      {
+        id: symbolId(packageName, name.name),
+        name: name.name,
+        packageName,
+        kind: "mixin",
+        line: name.line,
+        startLine: definer.line,
+        endLine: name.line,
+        ...(pragma ? { pragma } : {}),
+      },
+      {
+        startColumn: definer.column,
+        signature: `def_mixin(:${name.name})`,
+      },
+    );
+    emitSymbol(symbol);
 
     if (cursor.peek()?.type === "comma") {
       cursor.next();
@@ -623,20 +795,25 @@ export function parseMagikFile(
     } else {
       skipUntilMatchingParen(cursor);
     }
+    symbol.endLine = lastConsumedLine(cursor, symbol.startLine);
   }
 
-  function parseMethod(modifiers: {
-    isPrivate: boolean;
-    isIter: boolean;
-    isAbstract: boolean;
-  }): void {
+  function parseMethod(
+    modifiers: {
+      isPrivate: boolean;
+      isIter: boolean;
+      isAbstract: boolean;
+    },
+    startLine: number,
+  ): void {
+    attemptedDefinitions += 1;
     const methodKeyword = cursor.next()!;
     const receiver = readQualifiedName(cursor);
     if (!receiver) {
       return;
     }
 
-    let methodName: { name: string; line: number } | undefined;
+    let methodName: { name: string; line: number; column: number } | undefined;
     if (cursor.peek()?.type === "dot") {
       cursor.next();
       methodName = readMethodName(cursor);
@@ -651,24 +828,40 @@ export function parseMagikFile(
     const packageName = resolvePackage(receiver.packageName, currentPackage);
     const id = methodId(packageName, receiver.name, methodName.name);
     const pragma = takePragma();
-    const symbol: MagikSymbol = {
-      id,
-      name: `${receiver.name}.${methodName.name}`,
-      packageName,
-      kind: "method",
-      line: methodName.line || methodKeyword.line,
-    };
+    const params = collectParameterSignature(cursor);
+    const modifierPrefix = [
+      modifiers.isPrivate ? "_private" : "",
+      modifiers.isIter ? "_iter" : "",
+      modifiers.isAbstract ? "_abstract" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const symbol = decorateSymbol(
+      {
+        id,
+        name: `${receiver.name}.${methodName.name}`,
+        packageName,
+        kind: "method",
+        line: methodName.line || methodKeyword.line,
+        startLine,
+        endLine: methodName.line || methodKeyword.line,
+        ...(pragma ? { pragma } : {}),
+      },
+      {
+        startColumn: methodName.column,
+        signature: `${modifierPrefix ? `${modifierPrefix} ` : ""}_method ${receiver.name}.${methodName.name}${params.signature}`,
+        containerId: symbolId(packageName, receiver.name),
+      },
+    );
     if (modifiers.isPrivate) {
       symbol.isPrivate = true;
+      symbol.visibility = "private";
     }
     if (modifiers.isIter) {
       symbol.isIter = true;
     }
     if (modifiers.isAbstract) {
       symbol.isAbstract = true;
-    }
-    if (pragma) {
-      symbol.pragma = pragma;
     }
     emitSymbol(symbol);
     emitEdge({
@@ -679,11 +872,12 @@ export function parseMagikFile(
     });
     knownTypes.set(receiver.name.toLowerCase(), packageName);
 
-    locals = collectParameterLocals(cursor);
+    locals = params.locals;
     currentScopeId = id;
     currentExemplar = receiver.name;
     currentExemplarPackage = packageName;
     methodDepth += 1;
+    openMethods.push({ symbol });
   }
 
   function parseSharedDefinition(
@@ -691,6 +885,7 @@ export function parseMagikFile(
     kind: MagikSymbolKind,
     line: number,
   ): void {
+    attemptedDefinitions += 1;
     if (cursor.peek()?.type === "lparen") {
       cursor.next();
     }
@@ -699,13 +894,22 @@ export function parseMagikFile(
       return;
     }
     const packageName = resolvePackage(receiver.packageName, currentPackage);
-    emitSymbol({
-      id: `${packageName}:${receiver.name}.${name.name}`,
-      name: `${receiver.name}.${name.name}`,
-      packageName,
-      kind,
-      line: name.line || line,
-    });
+    const symbol = decorateSymbol(
+      {
+        id: `${packageName}:${receiver.name}.${name.name}`,
+        name: `${receiver.name}.${name.name}`,
+        packageName,
+        kind,
+        line: name.line || line,
+        startLine: receiver.line,
+        endLine: name.line || line,
+      },
+      {
+        signature: `${receiver.name}.${kind}(:${name.name})`,
+        containerId: symbolId(packageName, receiver.name),
+      },
+    );
+    emitSymbol(symbol);
     knownTypes.set(receiver.name.toLowerCase(), packageName);
   }
 
@@ -716,11 +920,31 @@ export function parseMagikFile(
       return false;
     }
 
+    if (
+      token.type === "identifier" &&
+      (DYNAMIC_DISPATCH.has(token.lower) ||
+        token.lower === "!perform" ||
+        token.lower.endsWith("!perform")) &&
+      cursor.peek(1)?.type === "lparen"
+    ) {
+      return emitDynamicDispatch(undefined, currentExemplarPackage ?? currentPackage, currentExemplar ?? "_self");
+    }
+
     if (token.type === "keyword" && (token.lower === "_self" || token.lower === "_clone")) {
       cursor.next();
       if (cursor.peek()?.type === "dot") {
         cursor.next();
         const method = readMethodName(cursor);
+        if (method && DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
+          cursor.seek(start);
+          cursor.next();
+          cursor.next();
+          return emitDynamicDispatch(
+            undefined,
+            currentExemplarPackage ?? currentPackage,
+            currentExemplar ?? "_self",
+          );
+        }
         if (method && isCallSite(method.name)) {
           const pkg = currentExemplarPackage ?? currentPackage;
           const exemplar = currentExemplar ?? "_self";
@@ -777,11 +1001,21 @@ export function parseMagikFile(
       if (receiver && cursor.peek()?.type === "dot") {
         cursor.next();
         const method = readMethodName(cursor);
+        if (method && DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
+          const pkg = resolvePackage(
+            receiver.packageName,
+            knownTypes.get(receiver.name.toLowerCase()) ?? currentPackage,
+          );
+          return emitDynamicDispatch(receiver, pkg, receiver.name);
+        }
         if (method && isCallSite(method.name) && isCallableReceiver(receiver)) {
           const pkg = resolvePackage(
             receiver.packageName,
             knownTypes.get(receiver.name.toLowerCase()) ?? currentPackage,
           );
+          if (!isResolvedReceiver(receiver)) {
+            unresolvedReceivers += 1;
+          }
           emitEdge({
             sourceId: currentScopeId,
             targetId: methodId(pkg, receiver.name, method.name),
@@ -797,6 +1031,37 @@ export function parseMagikFile(
     return false;
   }
 
+  function emitDynamicDispatch(
+    receiver: QualifiedName | undefined,
+    packageName: string,
+    exemplar: string,
+  ): boolean {
+    dynamicDispatchCount += 1;
+    cursor.next();
+    if (cursor.peek()?.type !== "lparen") {
+      return true;
+    }
+    cursor.next();
+    const message = cursor.peek();
+    if (message?.type === "symbol") {
+      const methodName = message.value;
+      cursor.next();
+      emitEdge({
+        sourceId: currentScopeId!,
+        targetId: methodId(packageName, exemplar, methodName),
+        kind: "calls",
+        line: message.line,
+        variant: "dynamic",
+      });
+    } else {
+      unresolvedReceivers += 1;
+    }
+    if (receiver && !isResolvedReceiver(receiver)) {
+      unresolvedReceivers += 1;
+    }
+    return true;
+  }
+
   function isCallSite(methodName: string): boolean {
     if (methodName.endsWith("<<")) {
       return true;
@@ -809,22 +1074,21 @@ export function parseMagikFile(
     if (locals.has(lower) || CALL_SKIP_RECEIVERS.has(lower)) {
       return false;
     }
+    return true;
+  }
+
+  function isResolvedReceiver(receiver: QualifiedName): boolean {
+    const lower = receiver.name.toLowerCase();
     if (receiver.packageName) {
       return true;
     }
     if (knownTypes.has(lower) || knownGlobals.has(lower)) {
       return true;
     }
-    if (currentExemplar && lower === currentExemplar.toLowerCase()) {
-      return true;
-    }
-    // Bare receivers that are not locals/parameters are treated as Magik
-    // globals or exemplars. This keeps cross-file calls visible without
-    // attributing instance-variable traffic to arbitrary locals.
-    return true;
+    return Boolean(currentExemplar && lower === currentExemplar.toLowerCase());
   }
 
-  function skipUntilCurrentCall(_line: number): void {
+  function skipUntilCurrentCall(): void {
     if (cursor.peek()?.type === "rparen") {
       cursor.next();
       return;
