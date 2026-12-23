@@ -52,14 +52,14 @@ Do not rely on the graph alone. Read the original source file directly, then use
 Copy this checklist into the agent scratchpad when confidence is not high:
 
 1. Record `filePath`, `qualifiedName`, `startLine`, `endLine`, and `reasons`.
-2. If `unclosedBlocks > 0`, read the file directly; method slices may be truncated.
+2. If `unclosedBlocks > 0` or `syntaxAnomalies > 0`, read the file directly; method slices may be truncated.
 3. If `dynamicDispatchCount > 0`, inspect each `perform()` site in source.
 4. If `unresolvedReceivers` is high, confirm the receiver exemplar in source before trusting the call edge.
 5. After verifying, continue using graph slices for the remaining high-confidence symbols.
 
 ## What the graph contains
 
-- Symbols: modules, exemplars, mixins, methods, shared constants/variables, properties, slot access, globals
+- Symbols: modules, exemplars, mixins, methods, shared constants/variables, properties, slot access, pseudo slots, globals and global procedures
 - Edges: inheritance, method definition, calls, module requires, load-list files
 - Metadata: package, pragma classify level/topics/usage, privacy, iterator/abstract flags, documentation comments
 

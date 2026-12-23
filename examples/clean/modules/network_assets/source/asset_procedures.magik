@@ -1,0 +1,30 @@
+_package user
+$
+## Global helper that normalises an asset identifier.
+_pragma(classify_level=basic, topic={network})
+_global normalise_asset_id << _proc(raw_id, prefix)
+    _local text << raw_id.as_text()
+    _if prefix _isnt _unset
+    _then
+        >> prefix + text
+    _endif
+    >> text
+_endproc
+$
+## Iterator procedure used by load scripts.
+_pragma(classify_level=basic, topic={network})
+_global each_asset_id << _iter _proc(ids)
+    _for id _over ids.elements()
+    _loop
+        _loopbody(normalise_asset_id(id, _unset))
+    _endloop
+_endproc
+$
+## Private procedure kept in the same package.
+_pragma(classify_level=restricted, topic={network})
+_private _proc @format_asset_label(asset)
+    >> asset.id.as_text()
+_endproc
+$
+_global asset_registry << _unset
+$

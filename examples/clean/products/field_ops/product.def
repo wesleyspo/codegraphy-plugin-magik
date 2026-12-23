@@ -1,0 +1,7 @@
+field_ops 1
+description
+    Field operations product for the synthetic network-asset workspace
+modules
+    sw_core
+    network_assets
+end

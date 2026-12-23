@@ -1,6 +1,6 @@
 {
   "name": "codegraphy-plugin-magik",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "GE Smallworld Magik static analysis plugin for CodeGraphy (.magik, module.def, product.def, and load_list.txt)",
   "license": "MIT",
   "author": "Wesley Silva de Oliveira",

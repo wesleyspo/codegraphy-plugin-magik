@@ -1,0 +1,93 @@
+_package user
+$
+## Construct a new network asset.
+_pragma(classify_level=basic, topic={network})
+_method network_asset.new(id)
+    >> _clone.init(id)
+_endmethod
+$
+## Initialise slot values for a cloned asset.
+_pragma(classify_level=restricted, topic={network}, usage={internal})
+_private _method network_asset.init(id)
+    .id << id
+    .status << network_asset.default_status
+    .collections_md << _unset
+    _return _self
+_endmethod
+$
+## True when the asset is in service.
+_pragma(classify_level=basic, topic={network})
+_method network_asset.active?
+    _return _self.status _is :in_service
+_endmethod
+$
+## Load related records, handling expected lookup failures.
+_pragma(classify_level=basic, topic={network})
+_method network_asset.load_related(store)
+    _handling error
+    _with _proc @handler(cond)
+        _return _unset
+    _endproc
+    _handling warning, error
+    _with _default
+    _protect
+        _lock store
+            store.lookup(_self.id)
+        _endlock
+    _protection
+        store.release()
+    _endprotect
+    _return _self
+_endmethod
+$
+## Iterate child identifiers.
+_pragma(classify_level=basic, topic={network})
+_iter _method network_asset.child_ids()
+    _for child _over _self.children.elements()
+    _loop
+        _loopbody(child.id)
+    _endloop
+_endmethod
+$
+## Dispatch a named update, including computed message names.
+_pragma(classify_level=restricted, topic={network})
+_method network_asset.dispatch(msg_name, suffix, target)
+    _self.perform(:activate!)
+    _self.perform(msg_name)
+    _self.perform(:build_ + suffix)
+    target.perform(msg_name, _self.id)
+    _return _self
+_endmethod
+$
+## Apply a status change through local variables and assignments.
+_pragma(classify_level=basic, topic={network})
+_method network_asset.apply_status(a_stream, l_order)
+    _local current << network_asset.new(l_order.id)
+    _local line << a_stream.get_line()
+    current.status << :in_service
+    current.inspection_note << _self.touch()
+    _self.status << :in_service
+    _if current.active?
+    _then
+        _self.touch()
+    _endif
+    _try _with cond
+        a_stream.close()
+    _when error
+        cond.report_string()
+    _endtry
+    _return line
+_endmethod
+$
+## Touch bookkeeping fields.
+_pragma(classify_level=basic, topic={network})
+_method network_asset.touch()
+    _self.status << :in_service
+_endmethod
+$
+## Setter generated in the same style as define_slot_access().
+_pragma(classify_level=restricted, topic={network})
+_method network_asset.status << val
+    .status << val
+_endmethod
+$

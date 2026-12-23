@@ -1,0 +1,6 @@
+_package user
+$
+## Truncated on purpose: the exemplar call never closes.
+def_slotted_exemplar(:broken_asset,
+    {
+        {:id, _unset}

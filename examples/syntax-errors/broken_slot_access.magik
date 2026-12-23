@@ -1,0 +1,13 @@
+_package user
+$
+def_slotted_exemplar(:broken_asset, {{:id, _unset}}, {})
+$
+## Broken define_slot_access(): the slot name is missing.
+broken_asset.define_slot_access(
+    :readable,
+    :writable)
+$
+_method broken_asset.ok()
+    _return _self
+_endmethod
+$

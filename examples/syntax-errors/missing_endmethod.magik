@@ -1,0 +1,18 @@
+_package user
+$
+_pragma(classify_level=basic, topic={network})
+def_slotted_exemplar(:survey_crew, {{:id, _unset}}, {})
+$
+## Missing _endmethod on purpose.
+_method survey_crew.broken()
+    _self.id
+$
+## This later method is valid and must still be mapped.
+_method survey_crew.ok()
+    _self.reset()
+_endmethod
+$
+_method survey_crew.reset()
+    _return _self
+_endmethod
+$

@@ -1,0 +1,11 @@
+network_assets 1
+description
+    Synthetic network asset module used to exercise the Magik plugin
+language
+    magik
+requires
+    sw_core
+    sw_geometry
+    sw_core
+    asset_common
+end

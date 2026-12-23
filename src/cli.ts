@@ -5,9 +5,15 @@ async function main(): Promise<void> {
   const target = process.argv[2] ?? process.cwd();
   const report = await analyzeDirectoryConfidence(target);
   process.stdout.write(report.text);
-  if (report.summary.level === "low") {
+  const hasLowFile = report.results.some((result) => result.confidence.level === "low");
+  const hasSyntaxIssue =
+    report.summary.metrics.unclosedBlocks > 0 || report.summary.metrics.syntaxAnomalies > 0;
+  if (hasLowFile || hasSyntaxIssue || report.summary.level === "low") {
     process.exitCode = 2;
-  } else if (report.summary.level === "medium") {
+  } else if (
+    report.summary.level === "medium" ||
+    report.results.some((result) => result.confidence.level === "medium")
+  ) {
     process.exitCode = 1;
   }
 }
