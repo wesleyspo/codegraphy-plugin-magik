@@ -445,6 +445,36 @@ _endmethod
     expect(result.confidence.metrics.dynamicDispatchCount).toBeGreaterThanOrEqual(3);
   });
 
+  it("does not attribute chained calls after closers or literals to _self", () => {
+    const source = `
+_method my_exemplar.run(arr)
+    fn().an_element()
+    arr[1].as_number()
+    "".concatenation("x")
+    6.min(3)
+    {}.new()
+    .task.debug("hi")
+_endmethod
+`;
+    const result = parseMagikFile("chained-receivers.magik", source);
+    expect(result.dependencies).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ targetId: "var:chain.an_element", variant: "variable" }),
+        expect.objectContaining({ targetId: "var:chain.as_number", variant: "variable" }),
+        expect.objectContaining({ targetId: "var:chain.concatenation", variant: "variable" }),
+        expect.objectContaining({ targetId: "var:chain.min", variant: "variable" }),
+        expect.objectContaining({ targetId: "var:chain.new", variant: "variable" }),
+        expect.objectContaining({ targetId: "var:task.debug", variant: "variable" }),
+      ]),
+    );
+    expect(result.dependencies.some((edge) => edge.targetId === "user:my_exemplar.an_element")).toBe(false);
+    expect(result.dependencies.some((edge) => edge.targetId === "user:my_exemplar.as_number")).toBe(false);
+    expect(result.dependencies.some((edge) => edge.targetId === "user:my_exemplar.concatenation")).toBe(false);
+    expect(result.dependencies.some((edge) => edge.targetId === "user:my_exemplar.min")).toBe(false);
+    expect(result.dependencies.some((edge) => edge.targetId === "user:my_exemplar.new")).toBe(false);
+    expect(result.dependencies.some((edge) => edge.targetId === "user:task.debug")).toBe(false);
+  });
+
   it("classifies slot assignments separately from calls", () => {
     const source = `
 _method network_asset.init(id)

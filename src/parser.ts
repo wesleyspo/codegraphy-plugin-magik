@@ -431,6 +431,32 @@ function skipDocComments(cursor: TokenCursor): string[] {
   return docs;
 }
 
+function isChainPredecessor(token: Token | undefined): boolean {
+  if (!token) {
+    return false;
+  }
+  return (
+    token.type === "rparen" ||
+    token.type === "rbracket" ||
+    token.type === "rbrace" ||
+    token.type === "identifier" ||
+    token.type === "symbol" ||
+    token.type === "literal"
+  );
+}
+
+function isImplicitSelfDot(cursor: TokenCursor): boolean {
+  const dot = cursor.peek();
+  if (!dot || dot.type !== "dot") {
+    return false;
+  }
+  const previous = cursor.peek(-1);
+  if (!previous || previous.line < dot.line) {
+    return true;
+  }
+  return !isChainPredecessor(previous);
+}
+
 function isDollar(token: Token | undefined): boolean {
   return token?.type === "other" && token.value === "$";
 }
@@ -1585,6 +1611,24 @@ export function parseMagikFile(
     }
 
     if (token.type === "dot") {
+      if (!isImplicitSelfDot(cursor)) {
+        const previous = cursor.peek(-1);
+        cursor.next();
+        const slot = readMethodName(cursor);
+        if (slot?.name.endsWith("<<")) {
+          const receiverLabel = previous?.type === "identifier" ? previous.value : "chain";
+          emitEdge({
+            sourceId: scope.symbol.id,
+            targetId: `var:${receiverLabel}.${slot.name}`,
+            kind: "calls",
+            line: slot.line,
+            variant: "assignment",
+          });
+          return true;
+        }
+        cursor.seek(start);
+        return false;
+      }
       cursor.next();
       const slot = readMethodName(cursor);
       if (slot && slot.name.endsWith("<<")) {
@@ -1652,9 +1696,42 @@ export function parseMagikFile(
     }
 
     if (token.type === "dot") {
+      const previous = cursor.peek(-1);
+      const implicitSelf = isImplicitSelfDot(cursor);
       cursor.next();
       const method = readMethodName(cursor);
-      if (method && DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
+      if (!method) {
+        cursor.seek(start);
+        return false;
+      }
+
+      if (!implicitSelf) {
+        const receiverLabel =
+          previous?.type === "identifier" ? previous.value : "chain";
+        if (DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
+          return emitDynamicDispatch(undefined, {
+            packageName: currentPackage,
+            exemplar: receiverLabel,
+            targetPrefix: `var:${receiverLabel}.`,
+            unresolved: false,
+            variant: "variable",
+          });
+        }
+        if (isCallSite(method.name)) {
+          emitCallEdge(
+            scope.symbol.id,
+            `var:${receiverLabel}.${method.name}`,
+            method.line,
+            method.name,
+            "variable",
+          );
+          return true;
+        }
+        cursor.seek(start);
+        return false;
+      }
+
+      if (DYNAMIC_DISPATCH.has(method.name.toLowerCase()) && cursor.peek()?.type === "lparen") {
         cursor.seek(start);
         cursor.next();
         const pkg = scope.exemplarPackage ?? currentPackage;
@@ -1666,11 +1743,38 @@ export function parseMagikFile(
           unresolved: false,
         });
       }
-      if (method && isCallSite(method.name)) {
+      if (isCallSite(method.name)) {
         const pkg = scope.exemplarPackage ?? currentPackage;
         const exemplar = scope.exemplar ?? "_self";
         emitCallEdge(scope.symbol.id, methodId(pkg, exemplar, method.name), method.line, method.name);
         return true;
+      }
+      if (cursor.peek()?.type === "dot" && cursor.peek()!.line === method.line) {
+        cursor.next();
+        const chained = readMethodName(cursor);
+        if (
+          chained &&
+          DYNAMIC_DISPATCH.has(chained.name.toLowerCase()) &&
+          cursor.peek()?.type === "lparen"
+        ) {
+          return emitDynamicDispatch(undefined, {
+            packageName: currentPackage,
+            exemplar: method.name,
+            targetPrefix: `var:${method.name}.`,
+            unresolved: false,
+            variant: "variable",
+          });
+        }
+        if (chained && isCallSite(chained.name)) {
+          emitCallEdge(
+            scope.symbol.id,
+            `var:${method.name}.${chained.name}`,
+            chained.line,
+            chained.name,
+            "variable",
+          );
+          return true;
+        }
       }
       cursor.seek(start);
       return false;

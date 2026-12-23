@@ -117,11 +117,14 @@ export function tokenizeMagik(source: string): Token[] {
         }
         advance();
       }
+      push(tokens, "literal", "string", line, column);
       lastSignificant = quote;
       continue;
     }
 
     if (code === 37) {
+      const startColumn = column;
+      const startLine = line;
       advance();
       if (i >= length) {
         break;
@@ -137,7 +140,30 @@ export function tokenizeMagik(source: string): Token[] {
       } else {
         advance();
       }
+      push(tokens, "literal", "char", startLine, startColumn);
       lastSignificant = 37;
+      continue;
+    }
+
+    if (code >= 48 && code <= 57) {
+      const start = i;
+      const startColumn = column;
+      advance();
+      while (i < length) {
+        const current = source.charCodeAt(i);
+        if (
+          (current >= 48 && current <= 57) ||
+          (current === 46 &&
+            source.charCodeAt(i + 1) >= 48 &&
+            source.charCodeAt(i + 1) <= 57)
+        ) {
+          advance();
+          continue;
+        }
+        break;
+      }
+      push(tokens, "literal", source.slice(start, i), line, startColumn);
+      lastSignificant = 48;
       continue;
     }
 

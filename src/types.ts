@@ -114,6 +114,7 @@ export type TokenType =
   | "keyword"
   | "symbol"
   | "identifier"
+  | "literal"
   | "doccomment"
   | "dot"
   | "colon"
